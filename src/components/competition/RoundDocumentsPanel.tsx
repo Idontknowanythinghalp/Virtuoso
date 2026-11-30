@@ -27,7 +27,10 @@ import {
   updateRoundDocumentTitleAction,
 } from "@/app/actions/documents";
 import { formatIstTimestamp } from "@/lib/date-time";
-import { uploadDocumentDirectToStorage } from "@/lib/documents/client-upload";
+import {
+  executeRoundDocumentUploadUiFlow,
+  uploadDocumentDirectToStorage,
+} from "@/lib/documents/client-upload";
 import {
   formatFileSizeBytes,
   getCompetitionDocumentFormatLabel,
@@ -150,51 +153,61 @@ export function RoundDocumentsPanel({
     setUploadState(null);
     setUploadStage("requesting_permission");
 
-    try {
-      const result = await uploadDocumentDirectToStorage({
-        title,
-        file: rawFile,
-        requestIntent: (params) =>
-          requestRoundDocumentUploadIntentAction({
-            eventId,
-            roundId,
-            ...params,
-          }),
-        finalizeUpload: (params) =>
-          finalizeRoundDocumentUploadAction({
-            eventId,
-            roundId,
-            ...params,
-          }),
-        onStageChange(stage) {
-          if (isMountedRef.current) {
-            setUploadStage(stage);
-          }
-        },
-      });
-
-      if (!isMountedRef.current) return;
-      setUploadState(result);
-      if (result.ok) {
+    await executeRoundDocumentUploadUiFlow({
+      runUpload: () =>
+        uploadDocumentDirectToStorage({
+          title,
+          file: rawFile,
+          requestIntent: (params) =>
+            requestRoundDocumentUploadIntentAction({
+              eventId,
+              roundId,
+              ...params,
+            }),
+          finalizeUpload: (params) =>
+            finalizeRoundDocumentUploadAction({
+              eventId,
+              roundId,
+              ...params,
+            }),
+          onStageChange(stage) {
+            if (isMountedRef.current) {
+              setUploadStage(stage);
+            }
+          },
+        }),
+      isMounted: () => isMountedRef.current,
+      setStage: setUploadStage,
+      setFeedback: setUploadState,
+      onSuccess: () => {
         uploadFormRef.current?.reset();
         router.refresh();
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setUploadStage(null);
-      }
-    }
+      },
+      timeoutErrorMessage:
+        "Document verification and saving timed out. No document was attached; please try again.",
+      unexpectedErrorMessage:
+        "Document verification and saving failed unexpectedly. No document was attached; please try again.",
+    });
   }
 
   function handleRenameSubmit(formData: FormData) {
     if (isBusy) return;
     setActionFeedback(null);
     startTransition(async () => {
-      const result = await updateRoundDocumentTitleAction(formData);
-      setActionFeedback(result);
-      if (result.ok) {
-        setEditingDocId(null);
-        router.refresh();
+      try {
+        const result = await updateRoundDocumentTitleAction(formData);
+        if (!isMountedRef.current) return;
+        setActionFeedback(result);
+        if (result.ok) {
+          setEditingDocId(null);
+          router.refresh();
+        }
+      } catch {
+        if (!isMountedRef.current) return;
+        setActionFeedback({
+          ok: false,
+          message: "Unexpected error while updating the document title. Please try again.",
+        });
       }
     });
   }
@@ -230,59 +243,70 @@ export function RoundDocumentsPanel({
     setActionFeedback(null);
     setReplaceStage("requesting_permission");
 
-    try {
-      const result = await uploadDocumentDirectToStorage({
-        title,
-        file: rawFile,
-        requestIntent: (params) =>
-          requestRoundDocumentReplaceIntentAction({
-            eventId,
-            roundId,
-            documentId,
-            ...params,
-          }),
-        finalizeUpload: (params) =>
-          finalizeRoundDocumentReplacementAction({
-            eventId,
-            roundId,
-            documentId,
-            title: params.title,
-            originalFilename: params.originalFilename,
-            newStorageObjectPath: params.storageObjectPath,
-          }),
-        onStageChange(stage) {
-          if (isMountedRef.current) {
-            setReplaceStage(stage);
-          }
-        },
-      });
-
-      if (!isMountedRef.current) return;
-      setActionFeedback(result);
-      if (result.ok) {
+    await executeRoundDocumentUploadUiFlow({
+      runUpload: () =>
+        uploadDocumentDirectToStorage({
+          title,
+          file: rawFile,
+          requestIntent: (params) =>
+            requestRoundDocumentReplaceIntentAction({
+              eventId,
+              roundId,
+              documentId,
+              ...params,
+            }),
+          finalizeUpload: (params) =>
+            finalizeRoundDocumentReplacementAction({
+              eventId,
+              roundId,
+              documentId,
+              title: params.title,
+              originalFilename: params.originalFilename,
+              newStorageObjectPath: params.storageObjectPath,
+            }),
+          onStageChange(stage) {
+            if (isMountedRef.current) {
+              setReplaceStage(stage);
+            }
+          },
+        }),
+      isMounted: () => isMountedRef.current,
+      setStage: setReplaceStage,
+      setFeedback: setActionFeedback,
+      onSuccess: () => {
         setReplacingDocId(null);
         router.refresh();
-      }
-    } finally {
-      if (isMountedRef.current) {
-        setReplaceStage(null);
-      }
-    }
+      },
+      timeoutErrorMessage:
+        "Replacement verification and saving timed out. The existing document remains active; please try again.",
+      unexpectedErrorMessage:
+        "Replacement verification and saving failed unexpectedly. The existing document remains active; please try again.",
+    });
   }
 
   function handleRemoveConfirm(documentId: string) {
     if (isBusy) return;
     setActionFeedback(null);
     startTransition(async () => {
-      const result = await removeRoundDocumentAction(
-        eventId,
-        roundId,
-        documentId,
-      );
-      setActionFeedback(result);
-      setConfirmRemoveDocId(null);
-      if (result.ok) {
-        router.refresh();
+      try {
+        const result = await removeRoundDocumentAction(
+          eventId,
+          roundId,
+          documentId,
+        );
+        if (!isMountedRef.current) return;
+        setActionFeedback(result);
+        setConfirmRemoveDocId(null);
+        if (result.ok) {
+          router.refresh();
+        }
+      } catch {
+        if (!isMountedRef.current) return;
+        setConfirmRemoveDocId(null);
+        setActionFeedback({
+          ok: false,
+          message: "Unexpected error while removing the document. Please try again.",
+        });
       }
     });
   }

@@ -766,6 +766,10 @@ export async function removeRoundDocumentWithDeps(
   };
 }
 
+function isTimeoutDetail(message: string | null | undefined): boolean {
+  return typeof message === "string" && /timed?\s*out/i.test(message);
+}
+
 async function verifyUploadedDocumentObject(
   deps: DirectUploadRoundDocumentOpsDeps,
   storageObjectPath: string,
@@ -782,14 +786,44 @@ async function verifyUploadedDocumentObject(
       objectPath: storageObjectPath,
     });
   } catch (err) {
-    reportSecondaryError(
+    const detail =
+      err instanceof Error ? err.message : "Unknown object inspection exception";
+    reportSecondaryError(deps, `${cleanupContext}-inspect`, detail);
+    const cleanupRes = await safeRemoveStorageObject(
       deps,
-      `${cleanupContext}-inspect`,
-      err instanceof Error ? err.message : "Unknown object inspection exception",
+      storageObjectPath,
+      `${cleanupContext}-exception-cleanup`,
     );
+    const timedOut =
+      (err instanceof Error && err.name === "StorageRequestTimeoutError") ||
+      isTimeoutDetail(detail);
+    const baseMessage = timedOut
+      ? `Document verification timed out while inspecting the uploaded ${expectedFormatNoun} in private storage. The document was not saved; please try uploading again.`
+      : `Unable to verify the uploaded ${expectedFormatNoun} in private storage. Please try uploading again.`;
     return {
       ok: false,
-      message: `Unable to verify the uploaded ${expectedFormatNoun} in private storage.`,
+      message: cleanupRes.ok
+        ? baseMessage
+        : `${baseMessage} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
+    };
+  }
+
+  if (inspection.timedOut || inspection.error) {
+    const cleanupRes = await safeRemoveStorageObject(
+      deps,
+      storageObjectPath,
+      `${cleanupContext}-error-cleanup`,
+    );
+    const timedOut =
+      Boolean(inspection.timedOut) || isTimeoutDetail(inspection.error);
+    const baseMessage = timedOut
+      ? `Document verification timed out while inspecting the uploaded ${expectedFormatNoun} in private storage. The document was not saved; please try uploading again.`
+      : `Unable to verify the uploaded ${expectedFormatNoun} in private storage${inspection.error ? ` (${inspection.error})` : ""}. Please try uploading again.`;
+    return {
+      ok: false,
+      message: cleanupRes.ok
+        ? baseMessage
+        : `${baseMessage} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 

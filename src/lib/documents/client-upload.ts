@@ -1,7 +1,6 @@
 import {
   COMPETITION_DOCUMENTS_BUCKET,
   getCompetitionDocumentSpecByFilename,
-  getCompetitionDocumentSpecByMime,
 } from "@/lib/documents/validation";
 import type {
   DirectUploadStage,
@@ -67,19 +66,14 @@ function classifyDirectUploadErrorMessage(rawMessage?: string): string {
   return "Direct upload to private storage failed. Please check your connection and try again.";
 }
 
-function resolveUploadContentType(file: File): string {
-  const declaredSpec = getCompetitionDocumentSpecByMime(file.type);
-  if (declaredSpec) {
-    return declaredSpec.mimeType;
-  }
-
+export function resolveUploadMimeType(file: File): string {
   const trimmed = (file.type ?? "").trim().toLowerCase();
-  if (trimmed) {
+  if (trimmed.length > 0) {
     return trimmed;
   }
 
-  // Fallback to extension-derived MIME only if browser leaves file.type empty;
-  // server-side intent validation will still enforce declared MIME rules if missing.
+  // Fallback to extension-derived MIME only when the browser leaves file.type empty;
+  // non-empty unsupported or mismatched MIME types are preserved so server validation rejects them.
   return getCompetitionDocumentSpecByFilename(file.name)?.mimeType ?? "";
 }
 
@@ -90,13 +84,14 @@ export async function runDirectDocumentUploadFlowWithDeps(
   },
   deps: DirectDocumentUploadDeps,
 ): Promise<DocumentOperationResult> {
+  let currentStage: DirectUploadStage = "requesting_permission";
   try {
-    deps.onStageChange?.("requesting_permission");
-    const declaredMime = (input.file.type ?? "").trim().toLowerCase();
+    deps.onStageChange?.(currentStage);
+    const resolvedMimeType = resolveUploadMimeType(input.file);
     const intent = await deps.requestIntent({
       title: input.title,
       fileName: input.file.name,
-      mimeType: declaredMime,
+      mimeType: resolvedMimeType,
       fileSizeBytes: input.file.size,
     });
 
@@ -108,8 +103,8 @@ export async function runDirectDocumentUploadFlowWithDeps(
       };
     }
 
-    const uploadContentType = resolveUploadContentType(input.file);
-    deps.onStageChange?.("uploading_storage");
+    currentStage = "uploading_storage";
+    deps.onStageChange?.(currentStage);
     let uploadResult: { error: { message?: string } | null };
     try {
       uploadResult = await deps.uploadToSignedUrl(
@@ -117,7 +112,7 @@ export async function runDirectDocumentUploadFlowWithDeps(
         intent.token,
         input.file,
         {
-          contentType: uploadContentType,
+          contentType: resolvedMimeType,
           cacheControl: "no-store",
           upsert: false,
         },
@@ -137,7 +132,8 @@ export async function runDirectDocumentUploadFlowWithDeps(
       };
     }
 
-    deps.onStageChange?.("finalising");
+    currentStage = "finalising";
+    deps.onStageChange?.(currentStage);
     const finalResult = await deps.finalizeUpload({
       title: input.title,
       originalFilename: input.file.name,
@@ -145,11 +141,61 @@ export async function runDirectDocumentUploadFlowWithDeps(
     });
 
     return finalResult;
-  } catch {
+  } catch (err) {
+    if (currentStage === "finalising") {
+      const detail = err instanceof Error ? err.message : "";
+      const isTimeout = /timed?\s*out|504|timeout/i.test(detail);
+      return {
+        ok: false,
+        message: isTimeout
+          ? "The file was uploaded to temporary storage, but server verification and saving timed out. The document was not saved; please try again."
+          : "The file was uploaded to temporary storage, but server verification and saving failed unexpectedly. The document was not saved; please try again.",
+      };
+    }
+
     return {
       ok: false,
       message: "Unexpected error during direct document upload. Please try again.",
     };
+  }
+}
+
+export async function executeRoundDocumentUploadUiFlow(params: {
+  runUpload: () => Promise<DocumentOperationResult>;
+  isMounted: () => boolean;
+  setStage: (stage: DirectUploadStage | null) => void;
+  setFeedback: (result: DocumentOperationResult) => void;
+  onSuccess?: () => void;
+  unexpectedErrorMessage: string;
+  timeoutErrorMessage: string;
+}): Promise<DocumentOperationResult> {
+  try {
+    const result = await params.runUpload();
+    if (!params.isMounted()) {
+      return result;
+    }
+    params.setFeedback(result);
+    if (result.ok) {
+      params.onSuccess?.();
+    }
+    return result;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "";
+    const isTimeout = /timed?\s*out|504|timeout|abort/i.test(detail);
+    const fallbackResult: DocumentOperationResult = {
+      ok: false,
+      message: isTimeout
+        ? params.timeoutErrorMessage
+        : params.unexpectedErrorMessage,
+    };
+    if (params.isMounted()) {
+      params.setFeedback(fallbackResult);
+    }
+    return fallbackResult;
+  } finally {
+    if (params.isMounted()) {
+      params.setStage(null);
+    }
   }
 }
 

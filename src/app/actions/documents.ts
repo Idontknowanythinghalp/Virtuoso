@@ -325,7 +325,7 @@ export async function requestRoundDocumentUploadIntentAction(input: {
     );
     return {
       ok: false,
-      message: "Unexpected error while preparing the round PDF upload.",
+      message: "Unexpected error while preparing the round document upload.",
     };
   }
 }
@@ -373,7 +373,7 @@ export async function finalizeRoundDocumentUploadAction(input: {
     );
     return {
       ok: false,
-      message: "Unexpected error while finalising the round PDF upload.",
+      message: "Unexpected error while finalising the round document upload.",
     };
   }
 }
@@ -423,7 +423,7 @@ export async function requestRoundDocumentReplaceIntentAction(input: {
     );
     return {
       ok: false,
-      message: "Unexpected error while preparing the replacement PDF upload.",
+      message: "Unexpected error while preparing the replacement document upload.",
     };
   }
 }
@@ -473,7 +473,7 @@ export async function finalizeRoundDocumentReplacementAction(input: {
     );
     return {
       ok: false,
-      message: "Unexpected error while finalising the replacement PDF.",
+      message: "Unexpected error while finalising the replacement document.",
     };
   }
 }
@@ -565,7 +565,7 @@ export async function removeRoundDocumentAction(
     );
     return {
       ok: false,
-      message: "Unexpected error while removing the round PDF.",
+      message: "Unexpected error while removing the round document.",
     };
   }
 }

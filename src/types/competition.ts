@@ -337,6 +337,7 @@ export interface UploadedStorageObjectInspection {
   contentType: string | null;
   headerBytes: Uint8Array | null;
   ooxmlEntries?: string[] | null;
+  timedOut?: boolean;
   error: string | null;
 }
 
