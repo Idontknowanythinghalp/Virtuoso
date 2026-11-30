@@ -6,7 +6,9 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { isAdminSupabaseConfigured } from "@/lib/supabase/server-env";
 import {
   PARTICIPANT_DOCUMENTS_LOAD_ERROR_MESSAGE,
+  PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
   PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+  checkParticipantDocumentAccessWithDeps,
   issueParticipantDocumentViewUrlWithDeps,
   loadParticipantRoundDocumentsWithDeps,
   resolveParticipantDocumentMetadataWithDeps,
@@ -17,7 +19,9 @@ import {
   type ParticipantVisibleRoundRef,
 } from "@/lib/team-portal/documents";
 import type {
+  CompetitionDocumentRecord,
   EventStatus,
+  ParticipantDocumentAccessStatusResult,
   ParticipantDocumentMetadataResult,
   ParticipantDocumentViewResult,
   RoundReleaseSessionRecord,
@@ -300,4 +304,118 @@ export async function loadParticipantDocumentMetadataForTeam(
     },
   );
 }
+
+const PARTICIPANT_DOCUMENT_ACCESS_SELECT =
+  "id, event_id, round_id, storage_bucket, storage_object_path, mime_type, status";
+
+/**
+ * Lightweight Stage 4.8 server-side access-status check for an open participant
+ * PDF viewer. Verifies document status, private Storage path safety, DB server
+ * time, and Stage 2C round visibility without generating a new signed URL.
+ */
+export async function checkParticipantDocumentAccessForTeam(
+  team: ActiveTeamSession,
+  documentId: string,
+): Promise<ParticipantDocumentAccessStatusResult> {
+  if (!isAdminSupabaseConfigured()) {
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  const supabase = await createSupabaseServerClient();
+  const admin = createSupabaseAdminClient();
+
+  return checkParticipantDocumentAccessWithDeps(
+    {
+      verifiedTeamContingentId: team.contingentId,
+      documentId,
+    },
+    {
+      async findDocumentById(id) {
+        const { data, error } = await admin
+          .from("competition_documents")
+          .select(PARTICIPANT_DOCUMENT_ACCESS_SELECT)
+          .eq("id", id)
+          .maybeSingle<
+            Pick<
+              CompetitionDocumentRecord,
+              | "id"
+              | "event_id"
+              | "round_id"
+              | "storage_bucket"
+              | "storage_object_path"
+              | "mime_type"
+              | "status"
+            >
+          >();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async getDbServerTimestamp() {
+        const { data, error } = await supabase.rpc("get_db_server_timestamp");
+        if (error || typeof data !== "string") {
+          return {
+            timestampIso: null,
+            error: error?.message ?? "Unable to verify database server time",
+          };
+        }
+        return { timestampIso: data, error: null };
+      },
+
+      async findEventById(eventId) {
+        const { data, error } = await admin
+          .from("events")
+          .select("id, status")
+          .eq("id", eventId)
+          .maybeSingle<ParticipantDocumentEventLookupRow>();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async findRoundById(roundId) {
+        const { data, error } = await admin
+          .from("rounds")
+          .select("id, event_id, status, duration_minutes, is_locked")
+          .eq("id", roundId)
+          .maybeSingle<ParticipantDocumentRoundLookupRow>();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async findReleaseSessionsForRound(roundId) {
+        const { data, error } = await admin
+          .from("round_release_sessions")
+          .select(
+            "id, event_id, round_id, session_number, duration_minutes, started_at, expires_at, closed_at, close_reason, released_by, closed_by, notes, created_at, updated_at",
+          )
+          .eq("round_id", roundId)
+          .is("closed_at", null)
+          .returns<RoundReleaseSessionRecord[]>();
+
+        return {
+          rows: data ?? [],
+          error: error ? error.message : null,
+        };
+      },
+
+      onError(context) {
+        console.error(`[team-portal-documents] ${context}`);
+      },
+    },
+  );
+}
+
 

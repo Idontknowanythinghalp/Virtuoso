@@ -1,10 +1,15 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+} from "pdfjs-dist";
 import {
   AlertTriangle,
   Loader2,
+  Lock,
   RefreshCw,
   RotateCcw,
   ZoomIn,
@@ -28,6 +33,8 @@ interface PdfDocumentViewerProps {
   expiresInSeconds: number;
   isRefreshingLink: boolean;
   onRefreshLink: () => void;
+  isRevoked?: boolean;
+  revokedMessage?: string | null;
 }
 
 interface PdfPageSheetProps {
@@ -38,6 +45,9 @@ interface PdfPageSheetProps {
   zoomMultiplier: number;
   defaultAspectRatio: number;
   scrollRoot: HTMLDivElement | null;
+  isRevoked: boolean;
+  registerRenderTask: (task: RenderTask) => void;
+  unregisterRenderTask: (task: RenderTask) => void;
   onVisibilityChange: (pageNumber: number, ratio: number) => void;
 }
 
@@ -45,6 +55,82 @@ function isRenderCancelledError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const name = "name" in err ? String((err as { name?: unknown }).name ?? "") : "";
   return name === "RenderingCancelledException";
+}
+
+function wipeCanvasElement(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  try {
+    const ctx = canvas.getContext("2d");
+    if (ctx && canvas.width > 0 && canvas.height > 0) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  } catch {
+    // Ignore context access errors during teardown.
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+  canvas.style.width = "0px";
+  canvas.style.height = "0px";
+}
+
+function wipeBytesBuffer(bytes: Uint8Array | null): void {
+  if (!bytes) return;
+  try {
+    if (bytes.byteLength > 0) {
+      bytes.fill(0);
+    }
+  } catch {
+    // Ignore if the underlying ArrayBuffer was detached by the PDF.js worker.
+  }
+}
+
+function releasePdfViewerResources(params: {
+  abortControllerRef: React.MutableRefObject<AbortController | null>;
+  activeRenderTasksRef: React.MutableRefObject<Set<RenderTask>>;
+  scrollContainerRef: React.MutableRefObject<HTMLDivElement | null>;
+  pdfDocRef: React.MutableRefObject<PDFDocumentProxy | null>;
+  loadingTaskRef: React.MutableRefObject<PDFDocumentLoadingTask | null>;
+  bytesRef: React.MutableRefObject<Uint8Array | null>;
+  visibilityMapRef: React.MutableRefObject<Map<number, number>>;
+}): void {
+  if (params.abortControllerRef.current) {
+    params.abortControllerRef.current.abort();
+    params.abortControllerRef.current = null;
+  }
+
+  for (const task of Array.from(params.activeRenderTasksRef.current)) {
+    try {
+      task.cancel();
+    } catch {
+      // Ignore cancellation errors during teardown.
+    }
+  }
+  params.activeRenderTasksRef.current.clear();
+
+  const container = params.scrollContainerRef.current;
+  if (container) {
+    const canvases = container.querySelectorAll("canvas");
+    for (const canvas of canvases) {
+      wipeCanvasElement(canvas);
+    }
+  }
+
+  const doc = params.pdfDocRef.current;
+  params.pdfDocRef.current = null;
+
+  const loadingTask = params.loadingTaskRef.current;
+  params.loadingTaskRef.current = null;
+
+  if (doc) {
+    void doc.cleanup(false).catch(() => {});
+  }
+  if (loadingTask) {
+    void loadingTask.destroy().catch(() => {});
+  }
+
+  wipeBytesBuffer(params.bytesRef.current);
+  params.bytesRef.current = null;
+  params.visibilityMapRef.current.clear();
 }
 
 function PdfPageSheet({
@@ -55,6 +141,9 @@ function PdfPageSheet({
   zoomMultiplier,
   defaultAspectRatio,
   scrollRoot,
+  isRevoked,
+  registerRenderTask,
+  unregisterRenderTask,
   onVisibilityChange,
 }: PdfPageSheetProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -71,6 +160,7 @@ function PdfPageSheet({
 
   // Lazy-activate pages near the scroll viewport so multi-page PDFs remain responsive on mobile
   useEffect(() => {
+    if (isRevoked) return;
     const node = containerRef.current;
     if (!node || typeof IntersectionObserver === "undefined") return;
 
@@ -91,10 +181,11 @@ function PdfPageSheet({
 
     observer.observe(node);
     return () => observer.disconnect();
-  }, [scrollRoot]);
+  }, [isRevoked, scrollRoot]);
 
   // Track visible intersection ratio for the Page X of N indicator
   useEffect(() => {
+    if (isRevoked) return;
     const node = containerRef.current;
     if (!node || typeof IntersectionObserver === "undefined") return;
 
@@ -118,25 +209,29 @@ function PdfPageSheet({
       onVisibilityChange(pageNumber, 0);
       observer.disconnect();
     };
-  }, [onVisibilityChange, pageNumber, scrollRoot]);
+  }, [isRevoked, onVisibilityChange, pageNumber, scrollRoot]);
 
   // Render the PDF page onto its canvas without re-downloading the PDF bytes
   useEffect(() => {
-    if (!shouldRender) return;
+    if (!shouldRender || isRevoked) {
+      wipeCanvasElement(canvasRef.current);
+      return;
+    }
 
     let cancelled = false;
     let activeRenderTask: RenderTask | null = null;
+    const canvasNode = canvasRef.current;
 
     async function renderPage() {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
+      const canvas = canvasNode;
+      if (!canvas || cancelled || isRevoked) return;
 
       setIsRendering(true);
       setPageError(null);
 
       try {
         const page = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
+        if (cancelled || isRevoked) return;
 
         const baseViewport = page.getViewport({ scale: 1 });
         setPageSize((prev) =>
@@ -156,6 +251,8 @@ function PdfPageSheet({
             typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
         });
 
+        if (cancelled || isRevoked) return;
+
         canvas.width = layout.pixelWidth;
         canvas.height = layout.pixelHeight;
         canvas.style.width = `${layout.cssWidth}px`;
@@ -172,14 +269,21 @@ function PdfPageSheet({
           viewport: renderViewport,
           transform,
         });
+        registerRenderTask(activeRenderTask);
 
         await activeRenderTask.promise;
+        if (cancelled || isRevoked) {
+          wipeCanvasElement(canvas);
+        }
       } catch (err) {
-        if (!cancelled && !isRenderCancelledError(err)) {
+        if (!cancelled && !isRevoked && !isRenderCancelledError(err)) {
           setPageError(`Unable to render page ${pageNumber}.`);
         }
       } finally {
-        if (!cancelled) {
+        if (activeRenderTask) {
+          unregisterRenderTask(activeRenderTask);
+        }
+        if (!cancelled && !isRevoked) {
           setIsRendering(false);
         }
       }
@@ -190,14 +294,25 @@ function PdfPageSheet({
     return () => {
       cancelled = true;
       if (activeRenderTask) {
+        unregisterRenderTask(activeRenderTask);
         try {
           activeRenderTask.cancel();
         } catch {
           // Ignore cancellation cleanup errors.
         }
       }
+      wipeCanvasElement(canvasNode);
     };
-  }, [availableWidth, pageNumber, pdfDoc, shouldRender, zoomMultiplier]);
+  }, [
+    availableWidth,
+    isRevoked,
+    pageNumber,
+    pdfDoc,
+    registerRenderTask,
+    shouldRender,
+    unregisterRenderTask,
+    zoomMultiplier,
+  ]);
 
   const referenceWidth = pageSize?.width ?? 595;
   const referenceHeight =
@@ -230,7 +345,7 @@ function PdfPageSheet({
           className="block bg-white"
         />
 
-        {isRendering && !pageError ? (
+        {isRendering && !pageError && !isRevoked ? (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0 flex items-center justify-center bg-white/75"
@@ -239,7 +354,7 @@ function PdfPageSheet({
           </div>
         ) : null}
 
-        {pageError ? (
+        {pageError && !isRevoked ? (
           <div
             role="alert"
             className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#2B0808] p-4 text-center text-xs text-red-200"
@@ -268,16 +383,25 @@ export function PdfDocumentViewer({
   expiresInSeconds,
   isRefreshingLink,
   onRefreshLink,
+  isRevoked = false,
+  revokedMessage = null,
 }: PdfDocumentViewerProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const visibilityMapRef = useRef<Map<number, number>>(new Map());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRenderTasksRef = useRef<Set<RenderTask>>(new Set());
+  const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  const loadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
+  const bytesRef = useRef<Uint8Array | null>(null);
+  const revokedRef = useRef<boolean>(isRevoked);
+
   const [scrollRootEl, setScrollRootEl] = useState<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(320);
   const [zoomMultiplier, setZoomMultiplier] = useState<number>(
     PDF_PREVIEW_DEFAULT_ZOOM,
   );
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
-  const [numPages, setNumPages] = useState<number>(0);
+  const [loadedNumPages, setLoadedNumPages] = useState<number>(0);
   const [defaultAspectRatio, setDefaultAspectRatio] = useState<number>(1.414);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [isLoadingDoc, setIsLoadingDoc] = useState<boolean>(true);
@@ -288,6 +412,14 @@ export function PdfDocumentViewer({
   const assignScrollRef = useCallback((node: HTMLDivElement | null) => {
     scrollContainerRef.current = node;
     setScrollRootEl(node);
+  }, []);
+
+  const registerRenderTask = useCallback((task: RenderTask) => {
+    activeRenderTasksRef.current.add(task);
+  }, []);
+
+  const unregisterRenderTask = useCallback((task: RenderTask) => {
+    activeRenderTasksRef.current.delete(task);
   }, []);
 
   // Measure the available stage width once and respond smoothly to screen rotation / resize
@@ -318,17 +450,38 @@ export function PdfDocumentViewer({
     return () => observer.disconnect();
   }, []);
 
+  // Immediately revoke in-flight renders, canvases, PDF.js objects, and PDF byte buffers
+  useEffect(() => {
+    revokedRef.current = isRevoked;
+    if (!isRevoked) return;
+
+    releasePdfViewerResources({
+      abortControllerRef,
+      activeRenderTasksRef,
+      scrollContainerRef,
+      pdfDocRef,
+      loadingTaskRef,
+      bytesRef,
+      visibilityMapRef,
+    });
+  }, [isRevoked]);
+
   // Fetch PDF bytes once per signed viewUrl and open via PDF.js without re-downloading on zoom/resize
   useEffect(() => {
+    if (revokedRef.current) {
+      return;
+    }
+
     let cancelled = false;
     const abortController = new AbortController();
-    let loadingTask: { destroy: () => Promise<void> } | null = null;
+    abortControllerRef.current = abortController;
+    let loadingTask: PDFDocumentLoadingTask | null = null;
 
     async function loadPdfDocument() {
       setIsLoadingDoc(true);
       setLoadFailure(null);
       setPdfDoc(null);
-      setNumPages(0);
+      setLoadedNumPages(0);
       setCurrentPage(1);
       visibilityMapRef.current.clear();
 
@@ -338,12 +491,14 @@ export function PdfDocumentViewer({
           cache: "no-store",
         });
 
+        if (cancelled || revokedRef.current) return;
+
         if (!response.ok) {
           const errorSnippet = await response
             .text()
             .then((txt) => txt.slice(0, 512))
             .catch(() => "");
-          if (cancelled) return;
+          if (cancelled || revokedRef.current) return;
           setLoadFailure(
             classifyPdfFetchFailure({
               status: response.status,
@@ -355,17 +510,28 @@ export function PdfDocumentViewer({
         }
 
         const buffer = await response.arrayBuffer();
-        if (cancelled) return;
-
         const bytes = new Uint8Array(buffer);
+        if (cancelled || revokedRef.current) {
+          wipeBytesBuffer(bytes);
+          return;
+        }
+
+        bytesRef.current = bytes;
+
         if (!hasPdfMagicHeader(bytes)) {
           const fallbackSnippet = new TextDecoder().decode(
             bytes.slice(0, 256),
           );
+          wipeBytesBuffer(bytesRef.current);
+          bytesRef.current = null;
+          if (cancelled || revokedRef.current) return;
           setLoadFailure(
             classifyPdfFetchFailure({
               bodyText: fallbackSnippet,
-              error: { name: "InvalidPDFException", message: "Invalid PDF header" },
+              error: {
+                name: "InvalidPDFException",
+                message: "Invalid PDF header",
+              },
             }),
           );
           setIsLoadingDoc(false);
@@ -373,7 +539,11 @@ export function PdfDocumentViewer({
         }
 
         const pdfjsLib = await import("pdfjs-dist");
-        if (cancelled) return;
+        if (cancelled || revokedRef.current) {
+          wipeBytesBuffer(bytesRef.current);
+          bytesRef.current = null;
+          return;
+        }
 
         if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
           pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -384,16 +554,23 @@ export function PdfDocumentViewer({
 
         const task = pdfjsLib.getDocument({ data: bytes });
         loadingTask = task;
+        loadingTaskRef.current = task;
 
         const doc = await task.promise;
-        if (cancelled) {
+        if (cancelled || revokedRef.current) {
+          await doc.cleanup(false).catch(() => {});
           await task.destroy().catch(() => {});
+          wipeBytesBuffer(bytesRef.current);
+          bytesRef.current = null;
+          loadingTaskRef.current = null;
           return;
         }
 
+        pdfDocRef.current = doc;
+
         try {
           const firstPage = await doc.getPage(1);
-          if (!cancelled) {
+          if (!cancelled && !revokedRef.current) {
             const firstViewport = firstPage.getViewport({ scale: 1 });
             if (firstViewport.width > 0 && firstViewport.height > 0) {
               setDefaultAspectRatio(firstViewport.height / firstViewport.width);
@@ -403,13 +580,13 @@ export function PdfDocumentViewer({
           // Retain A4 aspect ratio fallback if metadata inspection throws.
         }
 
-        if (!cancelled) {
-          setNumPages(doc.numPages);
+        if (!cancelled && !revokedRef.current) {
+          setLoadedNumPages(doc.numPages);
           setPdfDoc(doc);
           setIsLoadingDoc(false);
         }
       } catch (err) {
-        if (cancelled || abortController.signal.aborted) {
+        if (cancelled || revokedRef.current || abortController.signal.aborted) {
           return;
         }
         setLoadFailure(classifyPdfFetchFailure({ error: err }));
@@ -425,6 +602,15 @@ export function PdfDocumentViewer({
       if (loadingTask) {
         void loadingTask.destroy().catch(() => {});
       }
+      releasePdfViewerResources({
+        abortControllerRef,
+        activeRenderTasksRef,
+        scrollContainerRef,
+        pdfDocRef,
+        loadingTaskRef,
+        bytesRef,
+        visibilityMapRef,
+      });
     };
   }, [viewUrl, retryNonce]);
 
@@ -455,13 +641,19 @@ export function PdfDocumentViewer({
     [],
   );
 
+  const effectivePdfDoc = isRevoked ? null : pdfDoc;
+  const numPages = isRevoked ? 0 : loadedNumPages;
   const zoomPercent = Math.round(zoomMultiplier * 100);
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded border border-[#542525] bg-[#190303]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#542525] bg-[#2B0808] px-3 py-2 text-xs text-[#F5F0EC]">
         <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
-          {pdfDoc && numPages > 0 ? (
+          {isRevoked ? (
+            <span className="rounded border border-red-400/40 bg-[#350A0A] px-2 py-1 text-red-200">
+              Access revoked
+            </span>
+          ) : effectivePdfDoc && numPages > 0 ? (
             <span className="rounded border border-[#542525] bg-[#200000] px-2 py-1 text-[#D9AD61]">
               Page {currentPage} of {numPages}
             </span>
@@ -477,7 +669,9 @@ export function PdfDocumentViewer({
             type="button"
             aria-label="Zoom out"
             disabled={
-              !pdfDoc || zoomMultiplier <= PDF_PREVIEW_MIN_ZOOM
+              isRevoked ||
+              !effectivePdfDoc ||
+              zoomMultiplier <= PDF_PREVIEW_MIN_ZOOM
             }
             onClick={() =>
               setZoomMultiplier((prev) =>
@@ -492,7 +686,7 @@ export function PdfDocumentViewer({
           <button
             type="button"
             aria-label="Reset zoom to fit width"
-            disabled={!pdfDoc}
+            disabled={isRevoked || !effectivePdfDoc}
             onClick={() => setZoomMultiplier(PDF_PREVIEW_DEFAULT_ZOOM)}
             className="inline-flex min-h-9 items-center justify-center rounded border border-[#542525] bg-[#200000] px-2.5 font-mono text-[11px] tabular-nums text-[#F5F0EC] transition-colors hover:border-[#D9AD61] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] disabled:cursor-not-allowed disabled:opacity-45"
           >
@@ -503,7 +697,9 @@ export function PdfDocumentViewer({
             type="button"
             aria-label="Zoom in"
             disabled={
-              !pdfDoc || zoomMultiplier >= PDF_PREVIEW_MAX_ZOOM
+              isRevoked ||
+              !effectivePdfDoc ||
+              zoomMultiplier >= PDF_PREVIEW_MAX_ZOOM
             }
             onClick={() =>
               setZoomMultiplier((prev) =>
@@ -522,7 +718,26 @@ export function PdfDocumentViewer({
         aria-label={`PDF preview for ${title}`}
         className="min-h-0 flex-1 overflow-auto p-2 sm:p-4"
       >
-        {isLoadingDoc ? (
+        {isRevoked ? (
+          <div
+            role="alert"
+            className="mx-auto my-6 flex max-w-md flex-col items-center gap-4 rounded-lg border border-red-400/45 bg-[#2B0808] p-5 text-center text-[#F5F0EC]"
+          >
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border border-red-400/40 bg-[#350A0A] text-red-300">
+              <Lock className="h-5 w-5" aria-hidden="true" />
+            </div>
+
+            <div className="space-y-1.5">
+              <h5 className="font-display text-sm font-semibold text-[#F5F0EC]">
+                Round Closed — Document Access Unavailable
+              </h5>
+              <p className="text-xs leading-relaxed text-[#B9AAA5]">
+                {revokedMessage ??
+                  "This round has closed and this document is no longer available."}
+              </p>
+            </div>
+          </div>
+        ) : isLoadingDoc ? (
           <div
             role="status"
             aria-live="polite"
@@ -565,7 +780,7 @@ export function PdfDocumentViewer({
               {loadFailure.canRefreshLink ? (
                 <button
                   type="button"
-                  disabled={isRefreshingLink}
+                  disabled={isRefreshingLink || isRevoked}
                   onClick={onRefreshLink}
                   className="inline-flex min-h-10 items-center gap-1.5 rounded-md bg-[#D9AD61] px-3.5 py-1.5 text-xs font-semibold text-[#200000] transition-colors hover:bg-[#E4BC77] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] disabled:cursor-not-allowed disabled:opacity-60"
                 >
@@ -582,8 +797,9 @@ export function PdfDocumentViewer({
               {loadFailure.kind !== "expired_or_invalid_url" ? (
                 <button
                   type="button"
+                  disabled={isRevoked}
                   onClick={() => setRetryNonce((prev) => prev + 1)}
-                  className="inline-flex min-h-10 items-center gap-1.5 rounded-md border border-[#542525] bg-[#350A0A] px-3.5 py-1.5 text-xs font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#401010] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-md border border-[#542525] bg-[#350A0A] px-3.5 py-1.5 text-xs font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#401010] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Retry Preview</span>
@@ -591,19 +807,22 @@ export function PdfDocumentViewer({
               ) : null}
             </div>
           </div>
-        ) : pdfDoc && numPages > 0 ? (
+        ) : effectivePdfDoc && numPages > 0 ? (
           <div className="flex min-w-full w-max flex-col items-center gap-4 pb-2">
             {Array.from({ length: numPages }, (_, index) => index + 1).map(
               (pageNumber) => (
                 <PdfPageSheet
                   key={`${viewUrl}-page-${pageNumber}`}
-                  pdfDoc={pdfDoc}
+                  pdfDoc={effectivePdfDoc}
                   pageNumber={pageNumber}
                   totalPages={numPages}
                   availableWidth={containerWidth}
                   zoomMultiplier={zoomMultiplier}
                   defaultAspectRatio={defaultAspectRatio}
                   scrollRoot={scrollRootEl}
+                  isRevoked={isRevoked}
+                  registerRenderTask={registerRenderTask}
+                  unregisterRenderTask={unregisterRenderTask}
                   onVisibilityChange={handleVisibilityChange}
                 />
               ),

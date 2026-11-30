@@ -392,4 +392,26 @@ export type ParticipantDocumentMetadataResult =
       reason: ParticipantDocumentViewDenyReason;
     };
 
+export type ParticipantDocumentAccessStatusResult =
+  | {
+      ok: true;
+      accessible: true;
+    }
+  | {
+      ok: true;
+      accessible: false;
+      reason: "not_visible" | "not_found";
+      message: string;
+    }
+  | {
+      ok: false;
+      reason:
+        | "unauthenticated"
+        | "organiser_forbidden"
+        | "invalid_team_session"
+        | "error";
+      message: string;
+    };
+
+
 

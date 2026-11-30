@@ -10,6 +10,7 @@ import {
 import type {
   CompetitionDocumentRecord,
   EventStatus,
+  ParticipantDocumentAccessStatusResult,
   ParticipantDocumentMetadataResult,
   ParticipantDocumentViewResult,
   ParticipantRoundDocumentItem,
@@ -25,6 +26,9 @@ export const PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE =
 
 export const PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE =
   "Unable to open this document right now. Please try again.";
+
+export const PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE =
+  "Unable to verify document access right now.";
 
 export type ParticipantDocumentLookupRow = Pick<
   CompetitionDocumentRecord,
@@ -69,6 +73,39 @@ export type ParticipantDocumentRoundLookupRow = Pick<
   RoundRecord,
   "id" | "event_id" | "status" | "duration_minutes" | "is_locked"
 >;
+
+export interface CheckParticipantDocumentAccessDeps {
+  findDocumentById: (documentId: string) => Promise<{
+    row: Pick<
+      CompetitionDocumentRecord,
+      | "id"
+      | "event_id"
+      | "round_id"
+      | "storage_bucket"
+      | "storage_object_path"
+      | "mime_type"
+      | "status"
+    > | null;
+    error: string | null;
+  }>;
+  getDbServerTimestamp: () => Promise<{
+    timestampIso: string | null;
+    error: string | null;
+  }>;
+  findEventById: (eventId: string) => Promise<{
+    row: ParticipantDocumentEventLookupRow | null;
+    error: string | null;
+  }>;
+  findRoundById: (roundId: string) => Promise<{
+    row: ParticipantDocumentRoundLookupRow | null;
+    error: string | null;
+  }>;
+  findReleaseSessionsForRound: (roundId: string) => Promise<{
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  }>;
+  onError?: (context: string, detail: string) => void;
+}
 
 export interface ResolveParticipantDocumentMetadataDeps {
   findDocumentById: (documentId: string) => Promise<{
@@ -785,4 +822,235 @@ export async function resolveParticipantDocumentMetadataWithDeps(
     },
   };
 }
+
+/**
+ * Lightweight server-side access check for an open participant document viewer.
+ * Re-verifies document status, private Storage path safety, authoritative DB server time,
+ * and Stage 2C round-release visibility WITHOUT issuing a new signed Storage URL.
+ *
+ * Any database or timestamp error fails closed (`ok: false, reason: "error"`),
+ * never accidentally granting access.
+ */
+export async function checkParticipantDocumentAccessWithDeps(
+  params: {
+    verifiedTeamContingentId: string;
+    documentId: string;
+  },
+  deps: CheckParticipantDocumentAccessDeps,
+): Promise<ParticipantDocumentAccessStatusResult> {
+  const contingentCheck = validateUuid(
+    params.verifiedTeamContingentId,
+    "Contingent",
+  );
+  if (!contingentCheck.ok) {
+    return {
+      ok: false,
+      reason: "invalid_team_session",
+      message: "Your team session is no longer active. Please sign in again.",
+    };
+  }
+
+  const docCheck = validateUuid(params.documentId, "Document");
+  if (!docCheck.ok) {
+    return {
+      ok: true,
+      accessible: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+  const normalizedDocumentId = docCheck.value.toLowerCase();
+
+  let docRes: {
+    row: Pick<
+      CompetitionDocumentRecord,
+      | "id"
+      | "event_id"
+      | "round_id"
+      | "storage_bucket"
+      | "storage_object_path"
+      | "mime_type"
+      | "status"
+    > | null;
+    error: string | null;
+  };
+  try {
+    docRes = await deps.findDocumentById(normalizedDocumentId);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_lookup_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  if (docRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_lookup_error",
+      docRes.error,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  const doc = docRes.row;
+  if (
+    !doc ||
+    doc.status !== "active" ||
+    doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
+    doc.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+    !isSafeCompetitionDocumentStoragePath(
+      doc.storage_object_path,
+      doc.event_id,
+      doc.round_id,
+    )
+  ) {
+    return {
+      ok: true,
+      accessible: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  let dbTimeRes: { timestampIso: string | null; error: string | null };
+  try {
+    dbTimeRes = await deps.getDbServerTimestamp();
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_db_time_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  if (dbTimeRes.error || typeof dbTimeRes.timestampIso !== "string") {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_db_time_error",
+      dbTimeRes.error ?? "Missing database server timestamp",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  const dbNowMs = Date.parse(dbTimeRes.timestampIso);
+  if (!Number.isFinite(dbNowMs)) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_db_time_invalid",
+      dbTimeRes.timestampIso,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  let eventRes: {
+    row: ParticipantDocumentEventLookupRow | null;
+    error: string | null;
+  };
+  let roundRes: {
+    row: ParticipantDocumentRoundLookupRow | null;
+    error: string | null;
+  };
+  let sessionsRes: {
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  };
+
+  try {
+    [eventRes, roundRes, sessionsRes] = await Promise.all([
+      deps.findEventById(doc.event_id),
+      deps.findRoundById(doc.round_id),
+      deps.findReleaseSessionsForRound(doc.round_id),
+    ]);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_visibility_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  if (eventRes.error || roundRes.error || sessionsRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_access_visibility_error",
+      eventRes.error ?? roundRes.error ?? sessionsRes.error ?? "Lookup error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE,
+    };
+  }
+
+  const event = eventRes.row;
+  const round = roundRes.row;
+  if (
+    !event ||
+    !round ||
+    round.event_id.trim().toLowerCase() !== event.id.trim().toLowerCase()
+  ) {
+    return {
+      ok: true,
+      accessible: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const matchingSessions = sessionsRes.rows.filter(
+    (s) =>
+      s.event_id.trim().toLowerCase() === event.id.trim().toLowerCase() &&
+      s.round_id.trim().toLowerCase() === round.id.trim().toLowerCase(),
+  );
+
+  const derived = deriveRoundReleaseState({
+    round,
+    eventStatus: event.status,
+    sessions: matchingSessions,
+    dbNowMs,
+  });
+
+  if (!derived.isTeamVisible) {
+    return {
+      ok: true,
+      accessible: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  return {
+    ok: true,
+    accessible: true,
+  };
+}
+
 
