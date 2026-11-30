@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import {
   AlertTriangle,
-  ExternalLink,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -590,16 +589,6 @@ export function PdfDocumentViewer({
                   <span>Retry Preview</span>
                 </button>
               ) : null}
-
-              <a
-                href={viewUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-md border border-[#542525] bg-[#350A0A] px-3.5 py-1.5 text-xs font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#401010] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
-              >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Open in New Tab</span>
-              </a>
             </div>
           </div>
         ) : pdfDoc && numPages > 0 ? (

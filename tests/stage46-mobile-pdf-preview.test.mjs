@@ -122,8 +122,12 @@ test("Stage 4.6 (4) [Static & Security Audit]: Mobile PDF.js viewer preserves pr
     path.join(ROOT_DIR, "src/components/team/PdfDocumentViewer.tsx"),
     "utf8",
   );
-  const modalSource = fs.readFileSync(
+  const docsListSource = fs.readFileSync(
     path.join(ROOT_DIR, "src/components/team/ParticipantRoundDocuments.tsx"),
+    "utf8",
+  );
+  const dedicatedClientSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/components/team/DedicatedPdfViewerClient.tsx"),
     "utf8",
   );
   const storageSource = fs.readFileSync(
@@ -146,13 +150,14 @@ test("Stage 4.6 (4) [Static & Security Audit]: Mobile PDF.js viewer preserves pr
   // Single fetch per viewUrl (must NOT depend on containerWidth or zoomMultiplier)
   assert.match(viewerSource, /\},\s*\[viewUrl,\s*retryNonce\]\);/);
 
-  // Multi-page rendering, responsive ResizeObserver, zoom & recovery controls
+  // Multi-page rendering, responsive ResizeObserver, zoom & recovery controls (without raw URL Open in New Tab)
   assert.match(viewerSource, /ResizeObserver/);
   assert.match(viewerSource, /IntersectionObserver/);
   assert.match(viewerSource, /Page \{currentPage\} of \{numPages\}/);
   assert.match(viewerSource, /onRefreshLink/);
   assert.match(viewerSource, /Retry Preview/);
-  assert.match(viewerSource, /Open in New Tab/);
+  assert.equal(viewerSource.includes("Open in New Tab"), false);
+  assert.equal(viewerSource.includes("href={viewUrl}"), false);
 
   // Strict security: zero 3rd-party document viewers, zero iframes, zero service-role or public bucket access
   for (const forbidden of [
@@ -175,18 +180,21 @@ test("Stage 4.6 (4) [Static & Security Audit]: Mobile PDF.js viewer preserves pr
       `PdfDocumentViewer must not contain ${forbidden}`,
     );
     assert.equal(
-      modalSource.includes(forbidden),
+      docsListSource.includes(forbidden),
       false,
       `ParticipantRoundDocuments must not contain ${forbidden}`,
     );
+    assert.equal(
+      dedicatedClientSource.includes(forbidden),
+      false,
+      `DedicatedPdfViewerClient must not contain ${forbidden}`,
+    );
   }
 
-  // Modal preserves accessibility & existing signed URL workflow
-  assert.match(modalSource, /role="dialog"/);
-  assert.match(modalSource, /aria-modal="true"/);
-  assert.match(modalSource, /event\.key === "Escape"/);
-  assert.match(modalSource, /event\.key === "Tab"/);
-  assert.match(modalSource, /lastTriggerRef\.current\?\.focus\(\)/);
-  assert.match(modalSource, /href=\{activeViewer\.viewUrl\}/);
+  // New-tab workflow uses opaque documentId link and dedicated client invokes server action + storage signed URL
+  assert.match(docsListSource, /href=\{`\/team\/documents\/\$\{doc\.id\}`\}/);
+  assert.match(docsListSource, /target="_blank"/);
+  assert.match(docsListSource, /rel="noopener noreferrer"/);
+  assert.match(dedicatedClientSource, /viewParticipantRoundDocumentAction/);
   assert.match(storageSource, /createCompetitionDocumentSignedViewUrl/);
 });

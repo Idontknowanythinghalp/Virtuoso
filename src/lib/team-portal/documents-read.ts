@@ -9,6 +9,7 @@ import {
   PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
   issueParticipantDocumentViewUrlWithDeps,
   loadParticipantRoundDocumentsWithDeps,
+  resolveParticipantDocumentMetadataWithDeps,
   type LoadParticipantDocumentsOutcome,
   type ParticipantDocumentEventLookupRow,
   type ParticipantDocumentLookupRow,
@@ -16,6 +17,8 @@ import {
   type ParticipantVisibleRoundRef,
 } from "@/lib/team-portal/documents";
 import type {
+  EventStatus,
+  ParticipantDocumentMetadataResult,
   ParticipantDocumentViewResult,
   RoundReleaseSessionRecord,
 } from "@/types/competition";
@@ -186,3 +189,115 @@ export async function issueParticipantDocumentViewUrl(
     },
   );
 }
+
+/**
+ * Verifies document status, private Storage path safety, DB server time, and
+ * Stage 2C round visibility, returning sanitized viewer metadata for the
+ * dedicated participant PDF route without exposing storage paths or URLs.
+ */
+export async function loadParticipantDocumentMetadataForTeam(
+  team: ActiveTeamSession,
+  documentId: string,
+): Promise<ParticipantDocumentMetadataResult> {
+  if (!isAdminSupabaseConfigured()) {
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  const supabase = await createSupabaseServerClient();
+  const admin = createSupabaseAdminClient();
+
+  return resolveParticipantDocumentMetadataWithDeps(
+    {
+      verifiedTeamContingentId: team.contingentId,
+      documentId,
+    },
+    {
+      async findDocumentById(id) {
+        const { data, error } = await admin
+          .from("competition_documents")
+          .select(PARTICIPANT_DOCUMENT_SELECT)
+          .eq("id", id)
+          .maybeSingle<ParticipantDocumentLookupRow>();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async getDbServerTimestamp() {
+        const { data, error } = await supabase.rpc("get_db_server_timestamp");
+        if (error || typeof data !== "string") {
+          return {
+            timestampIso: null,
+            error: error?.message ?? "Unable to verify database server time",
+          };
+        }
+        return { timestampIso: data, error: null };
+      },
+
+      async findEventById(eventId) {
+        const { data, error } = await admin
+          .from("events")
+          .select("id, code, name, status")
+          .eq("id", eventId)
+          .maybeSingle<{
+            id: string;
+            code: string;
+            name: string;
+            status: EventStatus;
+          }>();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async findRoundById(roundId) {
+        const { data, error } = await admin
+          .from("rounds")
+          .select(
+            "id, event_id, round_number, name, status, duration_minutes, is_locked",
+          )
+          .eq("id", roundId)
+          .maybeSingle<
+            ParticipantDocumentRoundLookupRow & {
+              round_number: number;
+              name: string;
+            }
+          >();
+
+        return {
+          row: data ?? null,
+          error: error ? error.message : null,
+        };
+      },
+
+      async findReleaseSessionsForRound(roundId) {
+        const { data, error } = await admin
+          .from("round_release_sessions")
+          .select(
+            "id, event_id, round_id, session_number, duration_minutes, started_at, expires_at, closed_at, close_reason, released_by, closed_by, notes, created_at, updated_at",
+          )
+          .eq("round_id", roundId)
+          .is("closed_at", null)
+          .returns<RoundReleaseSessionRecord[]>();
+
+        return {
+          rows: data ?? [],
+          error: error ? error.message : null,
+        };
+      },
+
+      onError(context) {
+        console.error(`[team-portal-documents] ${context}`);
+      },
+    },
+  );
+}
+

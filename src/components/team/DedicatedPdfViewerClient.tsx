@@ -1,0 +1,293 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+} from "lucide-react";
+import { viewParticipantRoundDocumentAction } from "@/app/actions/team-documents";
+import { BrandMark } from "@/components/cms/BrandMark";
+import { PdfDocumentViewer } from "@/components/team/PdfDocumentViewer";
+import type {
+  ParticipantDocumentViewDenyReason,
+  ParticipantDocumentViewerContext,
+} from "@/types/competition";
+
+interface DedicatedPdfViewerClientProps {
+  document: ParticipantDocumentViewerContext;
+  teamCode: string;
+}
+
+type ViewerLoadState =
+  | { status: "loading" }
+  | {
+      status: "ready";
+      viewUrl: string;
+      expiresInSeconds: number;
+      refreshNonce: number;
+    }
+  | {
+      status: "error";
+      reason: ParticipantDocumentViewDenyReason;
+      message: string;
+    };
+
+export function DedicatedPdfViewerClient({
+  document,
+  teamCode,
+}: DedicatedPdfViewerClientProps) {
+  const [viewState, setViewState] = useState<ViewerLoadState>({
+    status: "loading",
+  });
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const loadAuthorizedUrl = useCallback(
+    async (isRefresh: boolean) => {
+      if (isRefresh) {
+        setIsRefreshing(true);
+      } else {
+        setViewState({ status: "loading" });
+      }
+
+      try {
+        const result = await viewParticipantRoundDocumentAction(document.id);
+
+        if (!result.ok) {
+          setViewState({
+            status: "error",
+            reason: result.reason,
+            message: result.message,
+          });
+          return;
+        }
+
+        setViewState((prev) => ({
+          status: "ready",
+          viewUrl: result.viewUrl,
+          expiresInSeconds: result.expiresInSeconds,
+          refreshNonce: prev.status === "ready" ? prev.refreshNonce + 1 : 1,
+        }));
+      } catch {
+        setViewState({
+          status: "error",
+          reason: "error",
+          message:
+            "Unable to open this document right now. Please try again.",
+        });
+      } finally {
+        setIsRefreshing(false);
+      }
+    },
+    [document.id],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function fetchInitialViewUrl() {
+      try {
+        const result = await viewParticipantRoundDocumentAction(document.id);
+        if (cancelled) return;
+
+        if (!result.ok) {
+          setViewState({
+            status: "error",
+            reason: result.reason,
+            message: result.message,
+          });
+          return;
+        }
+
+        setViewState({
+          status: "ready",
+          viewUrl: result.viewUrl,
+          expiresInSeconds: result.expiresInSeconds,
+          refreshNonce: 1,
+        });
+      } catch {
+        if (cancelled) return;
+        setViewState({
+          status: "error",
+          reason: "error",
+          message:
+            "Unable to open this document right now. Please try again.",
+        });
+      }
+    }
+
+    void fetchInitialViewUrl();
+    return () => {
+      cancelled = true;
+    };
+  }, [document.id]);
+
+  const isAuthFailure =
+    viewState.status === "error" &&
+    (viewState.reason === "unauthenticated" ||
+      viewState.reason === "invalid_team_session");
+  const isOrganiserFailure =
+    viewState.status === "error" && viewState.reason === "organiser_forbidden";
+  const isTransientFailure =
+    viewState.status === "error" && viewState.reason === "error";
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#200000] text-[#F5F0EC]">
+      <header className="shrink-0 border-b border-[#542525] bg-[#200000] px-3 py-2.5 sm:px-5 sm:py-3">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <BrandMark
+              src="/brand/virtuoso-emblem.png"
+              alt="Virtuoso Emblem"
+              className="h-9 w-9 shrink-0 rounded-md border border-[#542525] bg-[#2B0808] object-contain p-1"
+              fallbackLabel="V"
+            />
+            <div className="min-w-0">
+              <p className="truncate font-mono text-[11px] font-medium tracking-wide text-[#D9AD61]">
+                {document.eventCode} · Round {document.roundNumber} ·{" "}
+                {document.roundName}
+              </p>
+              <h1 className="truncate font-display text-sm font-bold text-[#F5F0EC] sm:text-base">
+                {document.title}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="hidden items-center gap-1.5 rounded-md border border-[#542525] bg-[#2B0808] px-2.5 py-1.5 sm:inline-flex">
+              <span className="text-[11px] font-medium text-[#B9AAA5]">
+                Team
+              </span>
+              <span className="font-mono text-xs font-semibold tracking-wide text-[#D9AD61]">
+                {teamCode}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={isRefreshing || viewState.status === "loading"}
+              onClick={() => void loadAuthorizedUrl(viewState.status === "ready")}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-md border border-[#542525] bg-[#350A0A] px-3 py-1.5 text-xs font-medium whitespace-nowrap text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#401010] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 shrink-0 ${isRefreshing ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              <span>{isRefreshing ? "Refreshing..." : "Refresh Link"}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="shrink-0 border-b border-[#542525] bg-[#2B0808] px-3 py-1.5 text-[11px] leading-relaxed text-[#B9AAA5] sm:px-5 sm:text-xs">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2">
+          <span>
+            Read-only round document viewer. Close this tab to return to Current
+            Rounds.
+          </span>
+          {viewState.status === "ready" ? (
+            <span className="font-mono text-[11px] text-[#D9AD61]">
+              Link expires in {viewState.expiresInSeconds}s
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col p-1.5 sm:p-3">
+        {viewState.status === "loading" ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex h-full flex-col items-center justify-center gap-3 rounded border border-[#542525] bg-[#190303] p-6 text-center"
+          >
+            <Loader2
+              className="h-7 w-7 animate-spin text-[#D9AD61]"
+              aria-hidden="true"
+            />
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-[#F5F0EC]">
+                Authorising document access...
+              </p>
+              <p className="text-xs text-[#B9AAA5]">
+                Verifying your team session and round release status.
+              </p>
+            </div>
+          </div>
+        ) : viewState.status === "error" ? (
+          <div className="flex h-full items-center justify-center rounded border border-[#542525] bg-[#190303] p-4">
+            <section
+              role="alert"
+              className="w-full max-w-md space-y-4 rounded-lg border border-red-400/45 bg-[#2B0808] p-6 text-center text-[#F5F0EC]"
+            >
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-red-400/40 bg-[#350A0A] text-red-300">
+                <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+              </div>
+
+              <div className="space-y-1.5">
+                <h2 className="font-display text-base font-bold text-[#F5F0EC]">
+                  {isAuthFailure
+                    ? "Team Session Ended"
+                    : isOrganiserFailure
+                      ? "Participant Access Only"
+                      : "Document Unavailable"}
+                </h2>
+                <p className="text-sm leading-relaxed text-[#B9AAA5]">
+                  {viewState.message}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                {isTransientFailure ? (
+                  <button
+                    type="button"
+                    onClick={() => void loadAuthorizedUrl(false)}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-md bg-[#D9AD61] px-4 py-2 text-xs font-semibold text-[#200000] transition-colors hover:bg-[#E4BC77] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Try Again</span>
+                  </button>
+                ) : null}
+
+                {isAuthFailure ? (
+                  <Link
+                    href={`/team/login?next=${encodeURIComponent(`/team/documents/${document.id}`)}`}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-md bg-[#D9AD61] px-4 py-2 text-xs font-semibold text-[#200000] transition-colors hover:bg-[#E4BC77] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
+                  >
+                    <span>Sign In Again</span>
+                  </Link>
+                ) : isOrganiserFailure ? (
+                  <Link
+                    href="/"
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-md bg-[#D9AD61] px-4 py-2 text-xs font-semibold text-[#200000] transition-colors hover:bg-[#E4BC77] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
+                  >
+                    <span>Return to Organiser CMS</span>
+                  </Link>
+                ) : (
+                  <Link
+                    href="/team/rounds"
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-md border border-[#542525] bg-[#350A0A] px-4 py-2 text-xs font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#401010] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61]"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Return to Current Rounds</span>
+                  </Link>
+                )}
+              </div>
+            </section>
+          </div>
+        ) : (
+          <PdfDocumentViewer
+            key={`${document.id}-${viewState.refreshNonce}`}
+            viewUrl={viewState.viewUrl}
+            title={document.title}
+            expiresInSeconds={viewState.expiresInSeconds}
+            isRefreshingLink={isRefreshing}
+            onRefreshLink={() => void loadAuthorizedUrl(true)}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

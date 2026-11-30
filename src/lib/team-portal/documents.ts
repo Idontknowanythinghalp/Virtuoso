@@ -10,6 +10,7 @@ import {
 import type {
   CompetitionDocumentRecord,
   EventStatus,
+  ParticipantDocumentMetadataResult,
   ParticipantDocumentViewResult,
   ParticipantRoundDocumentItem,
   RoundRecord,
@@ -68,6 +69,35 @@ export type ParticipantDocumentRoundLookupRow = Pick<
   RoundRecord,
   "id" | "event_id" | "status" | "duration_minutes" | "is_locked"
 >;
+
+export interface ResolveParticipantDocumentMetadataDeps {
+  findDocumentById: (documentId: string) => Promise<{
+    row: ParticipantDocumentLookupRow | null;
+    error: string | null;
+  }>;
+  getDbServerTimestamp: () => Promise<{
+    timestampIso: string | null;
+    error: string | null;
+  }>;
+  findEventById: (eventId: string) => Promise<{
+    row: { id: string; code: string; name: string; status: EventStatus } | null;
+    error: string | null;
+  }>;
+  findRoundById: (roundId: string) => Promise<{
+    row:
+      | (ParticipantDocumentRoundLookupRow & {
+          round_number: number;
+          name: string;
+        })
+      | null;
+    error: string | null;
+  }>;
+  findReleaseSessionsForRound: (roundId: string) => Promise<{
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  }>;
+  onError?: (context: string, detail: string) => void;
+}
 
 export interface IssueParticipantDocumentViewUrlDeps {
   findDocumentById: (documentId: string) => Promise<{
@@ -525,3 +555,234 @@ export async function issueParticipantDocumentViewUrlWithDeps(
       signedRes.expiresInSeconds ?? PARTICIPANT_DOCUMENT_VIEW_TTL_SECONDS,
   };
 }
+
+/**
+ * Verifies a participant's right to access a document and returns sanitized
+ * display metadata (title, event code/name, round number/name, size) without
+ * exposing Storage paths, buckets, or generating a signed URL yet.
+ */
+export async function resolveParticipantDocumentMetadataWithDeps(
+  params: {
+    verifiedTeamContingentId: string;
+    documentId: string;
+  },
+  deps: ResolveParticipantDocumentMetadataDeps,
+): Promise<ParticipantDocumentMetadataResult> {
+  const contingentCheck = validateUuid(
+    params.verifiedTeamContingentId,
+    "Contingent",
+  );
+  if (!contingentCheck.ok) {
+    return {
+      ok: false,
+      reason: "invalid_team_session",
+      message: "Your team session is no longer active. Please sign in again.",
+    };
+  }
+
+  const docCheck = validateUuid(params.documentId, "Document");
+  if (!docCheck.ok) {
+    return {
+      ok: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+  const normalizedDocumentId = docCheck.value.toLowerCase();
+
+  let docRes: {
+    row: ParticipantDocumentLookupRow | null;
+    error: string | null;
+  };
+  try {
+    docRes = await deps.findDocumentById(normalizedDocumentId);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_lookup_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  if (docRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_lookup_error",
+      docRes.error,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  const doc = docRes.row;
+  if (
+    !doc ||
+    doc.status !== "active" ||
+    doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
+    doc.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+    !isSafeCompetitionDocumentStoragePath(
+      doc.storage_object_path,
+      doc.event_id,
+      doc.round_id,
+    )
+  ) {
+    return {
+      ok: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  let dbTimeRes: { timestampIso: string | null; error: string | null };
+  try {
+    dbTimeRes = await deps.getDbServerTimestamp();
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_db_time_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  if (dbTimeRes.error || typeof dbTimeRes.timestampIso !== "string") {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_db_time_error",
+      dbTimeRes.error ?? "Missing database server timestamp",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  const dbNowMs = Date.parse(dbTimeRes.timestampIso);
+  if (!Number.isFinite(dbNowMs)) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_db_time_invalid",
+      dbTimeRes.timestampIso,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  let eventRes: {
+    row: { id: string; code: string; name: string; status: EventStatus } | null;
+    error: string | null;
+  };
+  let roundRes: {
+    row:
+      | (ParticipantDocumentRoundLookupRow & {
+          round_number: number;
+          name: string;
+        })
+      | null;
+    error: string | null;
+  };
+  let sessionsRes: {
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  };
+
+  try {
+    [eventRes, roundRes, sessionsRes] = await Promise.all([
+      deps.findEventById(doc.event_id),
+      deps.findRoundById(doc.round_id),
+      deps.findReleaseSessionsForRound(doc.round_id),
+    ]);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_visibility_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  if (eventRes.error || roundRes.error || sessionsRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_document_meta_visibility_error",
+      eventRes.error ?? roundRes.error ?? sessionsRes.error ?? "Lookup error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE,
+    };
+  }
+
+  const event = eventRes.row;
+  const round = roundRes.row;
+  if (
+    !event ||
+    !round ||
+    round.event_id.trim().toLowerCase() !== event.id.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const matchingSessions = sessionsRes.rows.filter(
+    (s) =>
+      s.event_id.trim().toLowerCase() === event.id.trim().toLowerCase() &&
+      s.round_id.trim().toLowerCase() === round.id.trim().toLowerCase(),
+  );
+
+  const derived = deriveRoundReleaseState({
+    round,
+    eventStatus: event.status,
+    sessions: matchingSessions,
+    dbNowMs,
+  });
+
+  if (!derived.isTeamVisible) {
+    return {
+      ok: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  return {
+    ok: true,
+    document: {
+      id: doc.id,
+      eventId: event.id,
+      eventCode: event.code,
+      eventName: event.name,
+      roundId: round.id,
+      roundNumber: round.round_number,
+      roundName: round.name,
+      title: doc.title,
+      fileSizeBytes: Number(doc.file_size_bytes),
+      updatedAt: doc.updated_at,
+    },
+  };
+}
+

@@ -159,7 +159,7 @@ export function classifyPdfFetchFailure(params: {
     return {
       kind: "corrupt_pdf",
       message:
-        "This PDF requires a password and cannot be previewed inline. Try Refresh Link or Open in New Tab.",
+        "This PDF requires a password and cannot be displayed. Select Refresh Link or contact a Virtuoso organiser.",
       canRefreshLink: true,
     };
   }
@@ -173,7 +173,7 @@ export function classifyPdfFetchFailure(params: {
     return {
       kind: "corrupt_pdf",
       message:
-        "The document preview could not be parsed cleanly. Select Refresh Link or use Open in New Tab.",
+        "The document could not be parsed cleanly. Select Refresh Link or contact a Virtuoso organiser.",
       canRefreshLink: true,
     };
   }
@@ -188,7 +188,7 @@ export function classifyPdfFetchFailure(params: {
     return {
       kind: "network",
       message:
-        "Unable to download the document preview over the current connection. Retry or Refresh Link below.",
+        "Unable to download the document over the current connection. Retry or Refresh Link below.",
       canRefreshLink: true,
     };
   }
@@ -196,7 +196,7 @@ export function classifyPdfFetchFailure(params: {
   return {
     kind: "unknown",
     message:
-      "Unable to render the in-app PDF preview right now. Try Refresh Link or Open in New Tab.",
+      "Unable to display this PDF right now. Select Refresh Link or Retry Preview.",
     canRefreshLink: true,
   };
 }

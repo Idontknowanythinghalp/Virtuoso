@@ -747,6 +747,14 @@ test("Stage 4.4B (6) [Static Structural Check]: Private bucket, server-only read
     path.join(ROOT_DIR, "src/components/team/ParticipantRoundDocuments.tsx"),
     "utf8",
   );
+  const dedicatedClientSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/components/team/DedicatedPdfViewerClient.tsx"),
+    "utf8",
+  );
+  const dedicatedPageSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/app/team/documents/[documentId]/page.tsx"),
+    "utf8",
+  );
   const roundsPageSource = fs.readFileSync(
     path.join(ROOT_DIR, "src/app/team/rounds/page.tsx"),
     "utf8",
@@ -779,11 +787,11 @@ test("Stage 4.4B (6) [Static Structural Check]: Private bucket, server-only read
   assert.match(teamDocActionSource, /TeamAuthError/);
   assert.equal(teamDocActionSource.includes("contingentId"), false);
 
-  // Client viewer uses cross-device PDF.js viewer + refresh/close without iframe, window.open, download attribute, or server imports
+  // Rounds list opens dedicated viewer route in new tab without iframe, window.open, download attribute, or server imports
   assert.match(viewerSource, /^"use client";/m);
-  assert.match(viewerSource, /viewParticipantRoundDocumentAction/);
+  assert.match(viewerSource, /href=\{`\/team\/documents\/\$\{doc\.id\}`\}/);
+  assert.match(viewerSource, /rel="noopener noreferrer"/);
   assert.equal(viewerSource.includes("<iframe"), false);
-  assert.match(viewerSource, /<PdfDocumentViewer[\s\S]*viewUrl=\{activeViewer\.viewUrl\}/);
   assert.equal(viewerSource.includes("window.open"), false);
   assert.equal(viewerSource.includes("window.alert"), false);
   assert.equal(viewerSource.includes("download"), false);
@@ -791,6 +799,21 @@ test("Stage 4.4B (6) [Static Structural Check]: Private bucket, server-only read
   assert.equal(viewerSource.includes("supabase/admin"), false);
   assert.equal(viewerSource.includes("SUPABASE_SERVICE_ROLE_KEY"), false);
   assert.equal(viewerSource.includes("getPublicUrl"), false);
+
+  // Dedicated viewer route & client use server guard + authorized server action + PDF.js viewer without unsafe shortcuts
+  assert.match(dedicatedPageSource, /requireActiveTeam/);
+  assert.match(dedicatedPageSource, /loadParticipantDocumentMetadataForTeam/);
+  assert.match(dedicatedClientSource, /^"use client";/m);
+  assert.match(dedicatedClientSource, /viewParticipantRoundDocumentAction/);
+  assert.equal(dedicatedClientSource.includes("<iframe"), false);
+  assert.match(dedicatedClientSource, /<PdfDocumentViewer[\s\S]*viewUrl=\{viewState\.viewUrl\}/);
+  assert.equal(dedicatedClientSource.includes("window.open"), false);
+  assert.equal(dedicatedClientSource.includes("window.alert"), false);
+  assert.equal(dedicatedClientSource.includes("download"), false);
+  assert.equal(dedicatedClientSource.includes("team-portal"), false);
+  assert.equal(dedicatedClientSource.includes("supabase/admin"), false);
+  assert.equal(dedicatedClientSource.includes("SUPABASE_SERVICE_ROLE_KEY"), false);
+  assert.equal(dedicatedClientSource.includes("getPublicUrl"), false);
 
   // Rounds page wires participant documents while preserving Stage 4.2 constraints
   assert.match(roundsPageSource, /loadParticipantDocumentsForVisibleRounds/);

@@ -368,3 +368,28 @@ export type ParticipantDocumentViewResult =
       reason: ParticipantDocumentViewDenyReason;
     };
 
+export interface ParticipantDocumentViewerContext {
+  id: string;
+  eventId: string;
+  eventCode: string;
+  eventName: string;
+  roundId: string;
+  roundNumber: number;
+  roundName: string;
+  title: string;
+  fileSizeBytes: number;
+  updatedAt: string;
+}
+
+export type ParticipantDocumentMetadataResult =
+  | {
+      ok: true;
+      document: ParticipantDocumentViewerContext;
+    }
+  | {
+      ok: false;
+      message: string;
+      reason: ParticipantDocumentViewDenyReason;
+    };
+
+
