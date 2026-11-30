@@ -278,6 +278,8 @@ export interface ReadOnlyLeaderboardRow {
 
 export type CompetitionDocumentStatus = "active" | "archived";
 
+export type CompetitionDocumentKind = "pdf" | "xlsx" | "xls";
+
 export interface CompetitionDocumentRecord {
   id: string;
   event_id: string;
@@ -334,6 +336,7 @@ export interface UploadedStorageObjectInspection {
   sizeBytes: number | null;
   contentType: string | null;
   headerBytes: Uint8Array | null;
+  ooxmlEntries?: string[] | null;
   error: string | null;
 }
 
@@ -342,6 +345,9 @@ export interface ParticipantRoundDocumentItem {
   eventId: string;
   roundId: string;
   title: string;
+  originalFilename: string;
+  mimeType: string;
+  documentKind: CompetitionDocumentKind;
   fileSizeBytes: number;
   updatedAt: string;
 }
@@ -360,6 +366,21 @@ export type ParticipantDocumentViewResult =
       documentId: string;
       title: string;
       viewUrl: string;
+      expiresInSeconds: number;
+    }
+  | {
+      ok: false;
+      message: string;
+      reason: ParticipantDocumentViewDenyReason;
+    };
+
+export type ParticipantExcelDownloadResult =
+  | {
+      ok: true;
+      documentId: string;
+      title: string;
+      downloadFilename: string;
+      downloadUrl: string;
       expiresInSeconds: number;
     }
   | {
@@ -412,6 +433,7 @@ export type ParticipantDocumentAccessStatusResult =
         | "error";
       message: string;
     };
+
 
 
 

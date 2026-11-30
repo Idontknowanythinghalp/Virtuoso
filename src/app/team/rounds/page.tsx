@@ -1,12 +1,17 @@
 import React from "react";
 import Link from "next/link";
-import { AlertTriangle, ArrowLeft, Layers, Radio } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Layers } from "lucide-react";
 import { logoutTeamAction } from "@/app/actions/team-auth";
 import { requireActiveTeam } from "@/lib/auth/team-guards";
-import { loadTeamCurrentRoundsForTeam } from "@/lib/team-portal/rounds-read";
+import {
+  loadTeamCurrentRoundsForTeam,
+  loadTeamRoundWindowsForVisibleRounds,
+} from "@/lib/team-portal/rounds-read";
 import { loadParticipantDocumentsForVisibleRounds } from "@/lib/team-portal/documents-read";
+import type { ParticipantTimedRoundItem } from "@/lib/competition/rounds-polling";
 import { BrandMark } from "@/components/cms/BrandMark";
 import { ParticipantRoundDocuments } from "@/components/team/ParticipantRoundDocuments";
+import { ParticipantRoundsManager } from "@/components/team/ParticipantRoundsManager";
 import { RefreshRoundsButton } from "@/components/team/RefreshRoundsButton";
 import { TeamPortalShell } from "@/components/team/TeamPortalShell";
 import { TeamStandingsNavLink } from "@/components/team/TeamStandingsLink";
@@ -16,9 +21,78 @@ export const dynamic = "force-dynamic";
 export default async function TeamCurrentRoundsPage() {
   const team = await requireActiveTeam({ nextPath: "/team/rounds" });
   const roundsResult = await loadTeamCurrentRoundsForTeam(team);
-  const documentsResult = roundsResult.ok
-    ? await loadParticipantDocumentsForVisibleRounds(team, roundsResult.rounds)
-    : null;
+  const [documentsResult, windowsResult] = roundsResult.ok
+    ? await Promise.all([
+        loadParticipantDocumentsForVisibleRounds(team, roundsResult.rounds),
+        loadTeamRoundWindowsForVisibleRounds(team, roundsResult.rounds),
+      ])
+    : [null, null];
+
+  const initialTimedRounds: ParticipantTimedRoundItem[] = [];
+  const initialRoundNumbers: Record<string, React.ReactNode> = {};
+  const initialDocumentPanels: Record<string, React.ReactNode> = {};
+
+  if (roundsResult.ok && windowsResult?.ok) {
+    for (const item of roundsResult.rounds) {
+      const windowRange =
+        windowsResult.windowsByRoundId[item.roundId.trim().toLowerCase()];
+      if (!windowRange) {
+        continue;
+      }
+
+      const docs = documentsResult?.ok
+        ? (documentsResult.documentsByRoundId[item.roundId] ?? [])
+        : [];
+
+      initialTimedRounds.push({
+        ...item,
+        startedAt: windowRange.startedAt,
+        expiresAt: windowRange.expiresAt,
+        documents: docs,
+      });
+
+      initialRoundNumbers[item.roundId] = <>Round {item.roundNumber}</>;
+      initialDocumentPanels[item.roundId] = (
+        <ParticipantRoundDocuments
+          eventCode={item.eventCode}
+          roundNumber={item.roundNumber}
+          roundName={item.roundName}
+          documents={docs}
+          loadError={
+            documentsResult && !documentsResult.ok
+              ? documentsResult.error
+              : null
+          }
+        />
+      );
+    }
+  }
+
+  const emptyStateContent = (
+    <div className="rounded-lg border border-[#542525] bg-[#2B0808] p-8 text-center sm:p-12">
+      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-md border border-[#542525] bg-[#350A0A] text-[#D9AD61]">
+        <Layers className="h-6 w-6" aria-hidden="true" />
+      </div>
+      <h2 className="mt-4 font-display text-base font-bold text-[#F5F0EC] sm:text-lg">
+        There are no active rounds available right now.
+      </h2>
+      <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#B9AAA5]">
+        When a competition round is open for teams, its details and round
+        documents will appear here automatically. You can also use{" "}
+        <span className="font-medium text-[#F5F0EC]">Refresh Rounds</span>{" "}
+        anytime.
+      </p>
+      <div className="mt-5">
+        <Link
+          href="/team"
+          className="inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-[#D9AD61]/60 bg-[#401010] px-4 py-2 text-sm font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#D9AD61] hover:text-[#200000] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] focus-visible:ring-offset-2 focus-visible:ring-offset-[#2B0808]"
+        >
+          <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>Back to Dashboard</span>
+        </Link>
+      </div>
+    </div>
+  );
 
   return (
     <TeamPortalShell
@@ -59,7 +133,7 @@ export default async function TeamCurrentRoundsPage() {
           <RefreshRoundsButton />
         </div>
 
-        {!roundsResult.ok ? (
+        {!roundsResult.ok || !windowsResult?.ok ? (
           <div
             role="alert"
             className="rounded-lg border border-amber-400/45 bg-[#350A0A] p-5 text-[#F5F0EC]"
@@ -74,101 +148,26 @@ export default async function TeamCurrentRoundsPage() {
                   Unable to Load Active Rounds
                 </h2>
                 <p className="text-sm leading-relaxed text-[#F5F0EC]/90">
-                  {roundsResult.error}
+                  {!roundsResult.ok
+                    ? roundsResult.error
+                    : "Unable to verify live round timing right now. Please refresh the page or contact a Virtuoso organiser."}
                 </p>
               </div>
             </div>
           </div>
-        ) : roundsResult.rounds.length === 0 ? (
-          <div className="rounded-lg border border-[#542525] bg-[#2B0808] p-8 text-center sm:p-12">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-md border border-[#542525] bg-[#350A0A] text-[#D9AD61]">
-              <Layers className="h-6 w-6" aria-hidden="true" />
-            </div>
-            <h2 className="mt-4 font-display text-base font-bold text-[#F5F0EC] sm:text-lg">
-              There are no active rounds available right now.
-            </h2>
-            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[#B9AAA5]">
-              When a competition round is open for teams, its details and round
-              documents will appear here. Use{" "}
-              <span className="font-medium text-[#F5F0EC]">Refresh Rounds</span>{" "}
-              once organisers announce a release.
-            </p>
-            <div className="mt-5">
-              <Link
-                href="/team"
-                className="inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-[#D9AD61]/60 bg-[#401010] px-4 py-2 text-sm font-medium text-[#F5F0EC] transition-colors hover:border-[#D9AD61] hover:bg-[#D9AD61] hover:text-[#200000] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AD61] focus-visible:ring-offset-2 focus-visible:ring-offset-[#2B0808]"
-              >
-                <ArrowLeft className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Back to Dashboard</span>
-              </Link>
-            </div>
-          </div>
         ) : (
-          <ul className="grid gap-5 md:grid-cols-2">
-            {roundsResult.rounds.map((item) => (
-              <li key={item.roundId}>
-                <article className="flex h-full flex-col justify-between overflow-hidden rounded-lg border border-[#542525] bg-[#2B0808] transition-colors hover:border-[#D9AD61]/55">
-                  <div className="flex-1">
-                    <div className="flex items-center justify-between gap-3 border-b border-[#542525] bg-[#350A0A] px-5 py-3">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-semibold uppercase tracking-wide text-[#D9AD61]">
-                          {item.eventCode}
-                        </span>
-                        <span
-                          className="text-xs text-[#542525]"
-                          aria-hidden="true"
-                        >
-                          ·
-                        </span>
-                        <span className="font-display text-xs font-semibold text-[#F5F0EC]">
-                          Round {item.roundNumber}
-                        </span>
-                      </div>
-                      <span className="inline-flex shrink-0 items-center gap-1.5 rounded border border-emerald-400/40 bg-emerald-950/60 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
-                        <Radio className="h-3 w-3" aria-hidden="true" />
-                        <span>Open Now</span>
-                      </span>
-                    </div>
-
-                    <div className="p-5">
-                      <p className="text-xs font-medium text-[#B9AAA5]">
-                        {item.eventName}
-                      </p>
-
-                      <h2 className="mt-1 font-display text-lg font-bold text-[#F5F0EC]">
-                        {item.roundName}
-                      </h2>
-
-                      <p className="mt-2.5 text-sm leading-relaxed text-[#B9AAA5]">
-                        {item.roundDescription?.trim()
-                          ? item.roundDescription
-                          : "No round description has been added yet."}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="px-5 pb-5">
-                    <ParticipantRoundDocuments
-                      eventCode={item.eventCode}
-                      roundNumber={item.roundNumber}
-                      roundName={item.roundName}
-                      documents={
-                        documentsResult?.ok
-                          ? (documentsResult.documentsByRoundId[item.roundId] ??
-                            [])
-                          : []
-                      }
-                      loadError={
-                        documentsResult && !documentsResult.ok
-                          ? documentsResult.error
-                          : null
-                      }
-                    />
-                  </div>
-                </article>
-              </li>
-            ))}
-          </ul>
+          <ParticipantRoundsManager
+            initialRounds={initialTimedRounds}
+            initialDbServerNowIso={windowsResult.dbServerNowIso}
+            initialDocumentsLoadError={
+              documentsResult && !documentsResult.ok
+                ? documentsResult.error
+                : null
+            }
+            emptyStateContent={emptyStateContent}
+            initialRoundNumbers={initialRoundNumbers}
+            initialDocumentPanels={initialDocumentPanels}
+          />
         )}
       </section>
     </TeamPortalShell>

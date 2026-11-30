@@ -2,11 +2,20 @@ import "server-only";
 
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
-  ALLOWED_COMPETITION_DOCUMENT_MIME,
   COMPETITION_DOCUMENTS_BUCKET,
   MAX_COMPETITION_DOCUMENT_BYTES,
+  XLSX_DOCUMENT_MIME,
+  extractZipEntryNames,
+  findZipEocdInfo,
+  getCompetitionDocumentSpecByStoragePath,
+  isSupportedCompetitionDocumentMime,
+  parseZipCentralDirectoryEntries,
+  sanitizeDownloadFilename,
 } from "@/lib/documents/validation";
-import type { UploadedStorageObjectInspection } from "@/types/competition";
+import type {
+  CompetitionDocumentKind,
+  UploadedStorageObjectInspection,
+} from "@/types/competition";
 
 export type { UploadedStorageObjectInspection };
 
@@ -28,7 +37,8 @@ export interface SignedUploadCreationResult {
   error?: string;
 }
 
-const PDF_HEADER_READ_LIMIT_BYTES = 16;
+const HEADER_READ_LIMIT_BYTES = 16;
+const ZIP_TAIL_READ_BYTES = 65_557;
 
 async function readLeadingBytesBounded(
   response: Response,
@@ -57,11 +67,72 @@ async function readLeadingBytesBounded(
     try {
       await reader.cancel();
     } catch {
-      // Ignore stream cancel errors after reading leading bytes.
+      // Ignore stream cancel errors after reading bounded bytes.
     }
   }
 
   return new Uint8Array(collected);
+}
+
+async function inspectXlsxOoxmlEntriesFromSignedUrl(
+  signedUrl: string,
+  totalSize: number,
+): Promise<string[] | null> {
+  const tailStart = Math.max(0, totalSize - ZIP_TAIL_READ_BYTES);
+  const tailRes = await fetch(signedUrl, {
+    headers: { Range: `bytes=${tailStart}-${totalSize - 1}` },
+    cache: "no-store",
+  });
+  if (tailRes.status !== 206 && tailRes.status !== 200) {
+    return null;
+  }
+
+  const tailBytes = await readLeadingBytesBounded(
+    tailRes,
+    tailRes.status === 200 ? totalSize : ZIP_TAIL_READ_BYTES,
+  );
+  if (!tailBytes) {
+    return null;
+  }
+
+  // If the signed URL ignored Range and returned the whole object (status 200),
+  // extract entries directly without an extra request.
+  if (tailRes.status === 200 && tailBytes.byteLength === totalSize) {
+    return extractZipEntryNames(tailBytes);
+  }
+
+  const eocd = findZipEocdInfo(tailBytes, totalSize);
+  if (!eocd || eocd.cdSize > MAX_COMPETITION_DOCUMENT_BYTES) {
+    return null;
+  }
+
+  if (eocd.cdOffset >= eocd.tailStartOffset) {
+    const localStart = eocd.cdOffset - eocd.tailStartOffset;
+    const localEnd = localStart + eocd.cdSize;
+    if (localEnd <= tailBytes.byteLength) {
+      return parseZipCentralDirectoryEntries(
+        tailBytes.subarray(localStart, localEnd),
+        eocd.totalEntries,
+      );
+    }
+  }
+
+  const cdRes = await fetch(signedUrl, {
+    headers: {
+      Range: `bytes=${eocd.cdOffset}-${eocd.cdOffset + eocd.cdSize - 1}`,
+    },
+    cache: "no-store",
+  });
+  if (cdRes.status !== 206 && cdRes.status !== 200) {
+    return null;
+  }
+
+  const cdBytes = await readLeadingBytesBounded(cdRes, eocd.cdSize);
+  if (!cdBytes || cdBytes.byteLength < eocd.cdSize) {
+    return null;
+  }
+
+  return parseZipCentralDirectoryEntries(cdBytes, eocd.totalEntries);
 }
 
 /**
@@ -105,7 +176,8 @@ export async function createCompetitionDocumentSignedUpload(params: {
  * Inspects an uploaded object in private Storage using the service-role client:
  * 1. Verifies existence and authoritative metadata (size, contentType) via info().
  * 2. Performs a bounded Range read (falling back to bounded download only within 25 MiB)
- *    to read the leading bytes for %PDF- signature verification.
+ *    to read leading magic bytes (PDF %PDF-, XLS OLE2, XLSX PK\x03\x04) and, for .xlsx,
+ *    the ZIP Central Directory entries for OOXML workbook verification.
  */
 export async function inspectUploadedCompetitionDocumentObject(params: {
   objectPath: string;
@@ -124,6 +196,7 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
         sizeBytes: null,
         contentType: null,
         headerBytes: null,
+        ooxmlEntries: null,
         error: infoError?.message ?? null,
       };
     }
@@ -139,24 +212,31 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
         .trim()
         .toLowerCase() || null;
 
+    const pathSpec = getCompetitionDocumentSpecByStoragePath(params.objectPath);
+
     if (
       rawSize === null ||
       !Number.isInteger(rawSize) ||
       rawSize <= 0 ||
       rawSize > MAX_COMPETITION_DOCUMENT_BYTES ||
-      rawContentType !== ALLOWED_COMPETITION_DOCUMENT_MIME
+      !isSupportedCompetitionDocumentMime(rawContentType) ||
+      !pathSpec ||
+      rawContentType !== pathSpec.mimeType
     ) {
       return {
         exists: true,
         sizeBytes: rawSize,
         contentType: rawContentType,
         headerBytes: null,
+        ooxmlEntries: null,
         error: null,
       };
     }
 
-    // Prefer a bounded Range read via a short-lived server-side signed URL.
+    const isXlsx = rawContentType === XLSX_DOCUMENT_MIME;
     let headerBytes: Uint8Array | null = null;
+    let ooxmlEntries: string[] | null = null;
+
     try {
       const { data: signedData, error: signedErr } = await bucket.createSignedUrl(
         params.objectPath,
@@ -164,25 +244,32 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
       );
       if (!signedErr && signedData?.signedUrl) {
         const res = await fetch(signedData.signedUrl, {
-          headers: { Range: `bytes=0-${PDF_HEADER_READ_LIMIT_BYTES - 1}` },
+          headers: { Range: `bytes=0-${HEADER_READ_LIMIT_BYTES - 1}` },
           cache: "no-store",
         });
         if (res.status === 206 || res.status === 200) {
           headerBytes = await readLeadingBytesBounded(
             res,
-            PDF_HEADER_READ_LIMIT_BYTES,
+            HEADER_READ_LIMIT_BYTES,
+          );
+        }
+
+        if (isXlsx && headerBytes) {
+          ooxmlEntries = await inspectXlsxOoxmlEntriesFromSignedUrl(
+            signedData.signedUrl,
+            rawSize,
           );
         }
       }
     } catch (rangeErr) {
       console.error(
-        "[documents-storage] bounded range header read failed, falling back to bounded download:",
+        "[documents-storage] bounded range read failed, falling back to bounded download:",
         rangeErr instanceof Error ? rangeErr.message : rangeErr,
       );
     }
 
     // Fallback to bounded download only after size <= 25 MiB is already confirmed via info().
-    if (!headerBytes) {
+    if (!headerBytes || (isXlsx && !ooxmlEntries)) {
       const { data: blob, error: downloadError } = await bucket.download(
         params.objectPath,
       );
@@ -196,13 +283,22 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
           sizeBytes: rawSize,
           contentType: rawContentType,
           headerBytes: null,
-          error: downloadError?.message ?? "Unable to read uploaded PDF header",
+          ooxmlEntries: null,
+          error:
+            downloadError?.message ?? "Unable to read uploaded document bytes",
         };
       }
-      const sliceBuffer = await blob
-        .slice(0, PDF_HEADER_READ_LIMIT_BYTES)
-        .arrayBuffer();
-      headerBytes = new Uint8Array(sliceBuffer);
+
+      if (isXlsx) {
+        const fullBytes = new Uint8Array(await blob.arrayBuffer());
+        headerBytes = fullBytes.slice(0, HEADER_READ_LIMIT_BYTES);
+        ooxmlEntries = extractZipEntryNames(fullBytes);
+      } else {
+        const sliceBuffer = await blob
+          .slice(0, HEADER_READ_LIMIT_BYTES)
+          .arrayBuffer();
+        headerBytes = new Uint8Array(sliceBuffer);
+      }
     }
 
     return {
@@ -210,6 +306,7 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
       sizeBytes: rawSize,
       contentType: rawContentType,
       headerBytes,
+      ooxmlEntries,
       error: null,
     };
   } catch (err) {
@@ -221,6 +318,7 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
       sizeBytes: null,
       contentType: null,
       headerBytes: null,
+      ooxmlEntries: null,
       error: message,
     };
   }
@@ -229,6 +327,14 @@ export async function inspectUploadedCompetitionDocumentObject(params: {
 export interface SignedViewCreationResult {
   ok: boolean;
   viewUrl?: string;
+  expiresInSeconds?: number;
+  error?: string;
+}
+
+export interface SignedDownloadCreationResult {
+  ok: boolean;
+  downloadUrl?: string;
+  downloadFilename?: string;
   expiresInSeconds?: number;
   error?: string;
 }
@@ -283,6 +389,59 @@ export async function createCompetitionDocumentSignedViewUrl(params: {
     const message =
       err instanceof Error ? err.message : "Unknown signed view URL error";
     console.error("[documents-storage] unexpected createSignedUrl error:", message);
+    return { ok: false, error: message };
+  }
+}
+
+/**
+ * Generates a short-lived signed URL configured for attachment download
+ * (`Content-Disposition: attachment`) of an authorised Excel workbook.
+ */
+export async function createCompetitionDocumentSignedDownloadUrl(params: {
+  objectPath: string;
+  downloadFilename: string;
+  expectedExtension: Extract<CompetitionDocumentKind, "xlsx" | "xls">;
+  expiresInSeconds?: number;
+}): Promise<SignedDownloadCreationResult> {
+  try {
+    const clampedTtl = clampCompetitionDocumentSignedViewTtl(
+      params.expiresInSeconds,
+    );
+    const safeFilename = sanitizeDownloadFilename(
+      params.downloadFilename,
+      params.expectedExtension,
+    );
+    const admin = createSupabaseAdminClient();
+    const { data, error } = await admin.storage
+      .from(COMPETITION_DOCUMENTS_BUCKET)
+      .createSignedUrl(params.objectPath, clampedTtl, {
+        download: safeFilename,
+      });
+
+    if (error || !data?.signedUrl) {
+      console.error(
+        "[documents-storage] createSignedUrl (download) failed:",
+        error?.message ?? "Missing signed download URL",
+      );
+      return {
+        ok: false,
+        error: error?.message ?? "Unable to generate temporary download link.",
+      };
+    }
+
+    return {
+      ok: true,
+      downloadUrl: data.signedUrl,
+      downloadFilename: safeFilename,
+      expiresInSeconds: clampedTtl,
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Unknown signed download URL error";
+    console.error(
+      "[documents-storage] unexpected createSignedUrl (download) error:",
+      message,
+    );
     return { ok: false, error: message };
   }
 }

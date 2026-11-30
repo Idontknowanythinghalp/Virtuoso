@@ -1,18 +1,26 @@
 import { deriveRoundReleaseState } from "@/lib/competition/round-release";
 import { validateUuid } from "@/lib/competition/validation";
 import {
-  ALLOWED_COMPETITION_DOCUMENT_MIME,
   COMPETITION_DOCUMENTS_BUCKET,
   PARTICIPANT_DOCUMENT_VIEW_TTL_SECONDS,
+  PDF_DOCUMENT_MIME,
   classifyCompetitionDocumentsLoadError,
+  getCompetitionDocumentSpecByMime,
+  getCompetitionDocumentSpecByStoragePath,
+  isExcelCompetitionDocumentMime,
+  isPdfCompetitionDocumentMime,
   isSafeCompetitionDocumentStoragePath,
+  isSupportedCompetitionDocumentMime,
+  sanitizeDownloadFilename,
 } from "@/lib/documents/validation";
 import type {
+  CompetitionDocumentKind,
   CompetitionDocumentRecord,
   EventStatus,
   ParticipantDocumentAccessStatusResult,
   ParticipantDocumentMetadataResult,
   ParticipantDocumentViewResult,
+  ParticipantExcelDownloadResult,
   ParticipantRoundDocumentItem,
   RoundRecord,
   RoundReleaseSessionRecord,
@@ -26,6 +34,9 @@ export const PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE =
 
 export const PARTICIPANT_DOCUMENT_OPEN_ERROR_MESSAGE =
   "Unable to open this document right now. Please try again.";
+
+export const PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE =
+  "Unable to download this Excel workbook right now. Please try again.";
 
 export const PARTICIPANT_DOCUMENT_ACCESS_CHECK_ERROR_MESSAGE =
   "Unable to verify document access right now.";
@@ -43,7 +54,9 @@ export type ParticipantDocumentLookupRow = Pick<
   | "status"
   | "created_at"
   | "updated_at"
->;
+> & {
+  original_filename?: string | null;
+};
 
 export type ParticipantVisibleRoundRef = {
   roundId: string;
@@ -169,6 +182,42 @@ export interface IssueParticipantDocumentViewUrlDeps {
   onError?: (context: string, detail: string) => void;
 }
 
+export interface IssueParticipantExcelDownloadUrlDeps {
+  findDocumentById: (documentId: string) => Promise<{
+    row: ParticipantDocumentLookupRow | null;
+    error: string | null;
+  }>;
+  getDbServerTimestamp: () => Promise<{
+    timestampIso: string | null;
+    error: string | null;
+  }>;
+  findEventById: (eventId: string) => Promise<{
+    row: ParticipantDocumentEventLookupRow | null;
+    error: string | null;
+  }>;
+  findRoundById: (roundId: string) => Promise<{
+    row: ParticipantDocumentRoundLookupRow | null;
+    error: string | null;
+  }>;
+  findReleaseSessionsForRound: (roundId: string) => Promise<{
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  }>;
+  createSignedDownloadUrl: (params: {
+    objectPath: string;
+    downloadFilename: string;
+    expectedExtension: Extract<CompetitionDocumentKind, "xlsx" | "xls">;
+    expiresInSeconds: number;
+  }) => Promise<{
+    ok: boolean;
+    downloadUrl?: string;
+    downloadFilename?: string;
+    expiresInSeconds?: number;
+    error?: string;
+  }>;
+  onError?: (context: string, detail: string) => void;
+}
+
 function reportParticipantDocError(
   onError: ((context: string, detail: string) => void) | undefined,
   context: string,
@@ -188,18 +237,27 @@ function reportParticipantDocError(
 function toParticipantRoundDocumentItem(
   row: ParticipantDocumentLookupRow,
 ): ParticipantRoundDocumentItem {
+  const spec =
+    getCompetitionDocumentSpecByMime(row.mime_type) ??
+    getCompetitionDocumentSpecByStoragePath(row.storage_object_path);
+  const kind: CompetitionDocumentKind = spec?.kind ?? "pdf";
+  const mimeType = spec?.mimeType ?? PDF_DOCUMENT_MIME;
+
   return {
     id: row.id,
     eventId: row.event_id,
     roundId: row.round_id,
     title: row.title,
+    originalFilename: sanitizeDownloadFilename(row.original_filename, kind),
+    mimeType,
+    documentKind: kind,
     fileSizeBytes: Number(row.file_size_bytes),
     updatedAt: row.updated_at,
   };
 }
 
 /**
- * Loads active PDF metadata for a team's already-verified visible rounds.
+ * Loads active PDF and Excel metadata for a team's already-verified visible rounds.
  * Strips internal Storage paths, buckets, and actor identifiers from the DTO.
  */
 export async function loadParticipantRoundDocumentsWithDeps(
@@ -295,11 +353,12 @@ export async function loadParticipantRoundDocumentsWithDeps(
     if (
       row.status !== "active" ||
       row.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
-      row.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+      !isSupportedCompetitionDocumentMime(row.mime_type) ||
       !isSafeCompetitionDocumentStoragePath(
         row.storage_object_path,
         row.event_id,
         row.round_id,
+        row.mime_type,
       )
     ) {
       continue;
@@ -409,11 +468,12 @@ export async function issueParticipantDocumentViewUrlWithDeps(
     !doc ||
     doc.status !== "active" ||
     doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
-    doc.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+    !isPdfCompetitionDocumentMime(doc.mime_type) ||
     !isSafeCompetitionDocumentStoragePath(
       doc.storage_object_path,
       doc.event_id,
       doc.round_id,
+      PDF_DOCUMENT_MIME,
     )
   ) {
     return {
@@ -664,11 +724,12 @@ export async function resolveParticipantDocumentMetadataWithDeps(
     !doc ||
     doc.status !== "active" ||
     doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
-    doc.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+    !isPdfCompetitionDocumentMime(doc.mime_type) ||
     !isSafeCompetitionDocumentStoragePath(
       doc.storage_object_path,
       doc.event_id,
       doc.round_id,
+      PDF_DOCUMENT_MIME,
     )
   ) {
     return {
@@ -907,11 +968,12 @@ export async function checkParticipantDocumentAccessWithDeps(
     !doc ||
     doc.status !== "active" ||
     doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
-    doc.mime_type !== ALLOWED_COMPETITION_DOCUMENT_MIME ||
+    !isPdfCompetitionDocumentMime(doc.mime_type) ||
     !isSafeCompetitionDocumentStoragePath(
       doc.storage_object_path,
       doc.event_id,
       doc.round_id,
+      PDF_DOCUMENT_MIME,
     )
   ) {
     return {
@@ -1050,6 +1112,280 @@ export async function checkParticipantDocumentAccessWithDeps(
   return {
     ok: true,
     accessible: true,
+  };
+}
+
+/**
+ * Verifies a participant's right to download an authorised Excel workbook (.xlsx or .xls)
+ * at request time, reusing the Stage 2C round release lifecycle against authoritative DB time.
+ *
+ * Strictly rejects PDFs (`reason: "not_found"`), archived documents, path mismatches, and
+ * hidden/closed/expired/unreleased rounds, returning an attachment signed download URL with
+ * a sanitised filename only when authorised.
+ */
+export async function issueParticipantExcelDownloadUrlWithDeps(
+  params: {
+    verifiedTeamContingentId: string;
+    documentId: string;
+  },
+  deps: IssueParticipantExcelDownloadUrlDeps,
+): Promise<ParticipantExcelDownloadResult> {
+  const contingentCheck = validateUuid(
+    params.verifiedTeamContingentId,
+    "Contingent",
+  );
+  if (!contingentCheck.ok) {
+    return {
+      ok: false,
+      reason: "invalid_team_session",
+      message: "Your team session is no longer active. Please sign in again.",
+    };
+  }
+
+  const docCheck = validateUuid(params.documentId, "Document");
+  if (!docCheck.ok) {
+    return {
+      ok: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+  const normalizedDocumentId = docCheck.value.toLowerCase();
+
+  let docRes: {
+    row: ParticipantDocumentLookupRow | null;
+    error: string | null;
+  };
+  try {
+    docRes = await deps.findDocumentById(normalizedDocumentId);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_lookup_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  if (docRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_lookup_error",
+      docRes.error,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  const doc = docRes.row;
+  const spec = doc ? getCompetitionDocumentSpecByMime(doc.mime_type) : null;
+  if (
+    !doc ||
+    doc.status !== "active" ||
+    doc.storage_bucket !== COMPETITION_DOCUMENTS_BUCKET ||
+    !spec ||
+    !spec.isExcel ||
+    !isExcelCompetitionDocumentMime(doc.mime_type) ||
+    !isSafeCompetitionDocumentStoragePath(
+      doc.storage_object_path,
+      doc.event_id,
+      doc.round_id,
+      doc.mime_type,
+    )
+  ) {
+    return {
+      ok: false,
+      reason: "not_found",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const expectedExtension: Extract<CompetitionDocumentKind, "xlsx" | "xls"> =
+    spec.kind === "xls" ? "xls" : "xlsx";
+
+  let dbTimeRes: { timestampIso: string | null; error: string | null };
+  try {
+    dbTimeRes = await deps.getDbServerTimestamp();
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_db_time_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  if (dbTimeRes.error || typeof dbTimeRes.timestampIso !== "string") {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_db_time_error",
+      dbTimeRes.error ?? "Missing database server timestamp",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  const dbNowMs = Date.parse(dbTimeRes.timestampIso);
+  if (!Number.isFinite(dbNowMs)) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_db_time_invalid",
+      dbTimeRes.timestampIso,
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  let eventRes: {
+    row: ParticipantDocumentEventLookupRow | null;
+    error: string | null;
+  };
+  let roundRes: {
+    row: ParticipantDocumentRoundLookupRow | null;
+    error: string | null;
+  };
+  let sessionsRes: {
+    rows: RoundReleaseSessionRecord[];
+    error: string | null;
+  };
+
+  try {
+    [eventRes, roundRes, sessionsRes] = await Promise.all([
+      deps.findEventById(doc.event_id),
+      deps.findRoundById(doc.round_id),
+      deps.findReleaseSessionsForRound(doc.round_id),
+    ]);
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_visibility_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  if (eventRes.error || roundRes.error || sessionsRes.error) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_visibility_error",
+      eventRes.error ?? roundRes.error ?? sessionsRes.error ?? "Lookup error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  const event = eventRes.row;
+  const round = roundRes.row;
+  if (
+    !event ||
+    !round ||
+    round.event_id.trim().toLowerCase() !== event.id.trim().toLowerCase()
+  ) {
+    return {
+      ok: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const matchingSessions = sessionsRes.rows.filter(
+    (s) =>
+      s.event_id.trim().toLowerCase() === event.id.trim().toLowerCase() &&
+      s.round_id.trim().toLowerCase() === round.id.trim().toLowerCase(),
+  );
+
+  const derived = deriveRoundReleaseState({
+    round,
+    eventStatus: event.status,
+    sessions: matchingSessions,
+    dbNowMs,
+  });
+
+  if (!derived.isTeamVisible) {
+    return {
+      ok: false,
+      reason: "not_visible",
+      message: PARTICIPANT_DOCUMENT_UNAVAILABLE_MESSAGE,
+    };
+  }
+
+  const downloadFilename = sanitizeDownloadFilename(
+    doc.original_filename,
+    expectedExtension,
+  );
+
+  let signedRes: {
+    ok: boolean;
+    downloadUrl?: string;
+    downloadFilename?: string;
+    expiresInSeconds?: number;
+    error?: string;
+  };
+  try {
+    signedRes = await deps.createSignedDownloadUrl({
+      objectPath: doc.storage_object_path!,
+      downloadFilename,
+      expectedExtension,
+      expiresInSeconds: PARTICIPANT_DOCUMENT_VIEW_TTL_SECONDS,
+    });
+  } catch (err) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_signed_url_throw",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  if (!signedRes.ok || !signedRes.downloadUrl) {
+    reportParticipantDocError(
+      deps.onError,
+      "participant_excel_signed_url_error",
+      signedRes.error ?? "Missing signed download URL",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message: PARTICIPANT_DOCUMENT_DOWNLOAD_ERROR_MESSAGE,
+    };
+  }
+
+  return {
+    ok: true,
+    documentId: doc.id,
+    title: doc.title,
+    downloadFilename: signedRes.downloadFilename ?? downloadFilename,
+    downloadUrl: signedRes.downloadUrl,
+    expiresInSeconds:
+      signedRes.expiresInSeconds ?? PARTICIPANT_DOCUMENT_VIEW_TTL_SECONDS,
   };
 }
 

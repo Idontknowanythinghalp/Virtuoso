@@ -787,14 +787,15 @@ test("Stage 4.4B (6) [Static Structural Check]: Private bucket, server-only read
   assert.match(teamDocActionSource, /TeamAuthError/);
   assert.equal(teamDocActionSource.includes("contingentId"), false);
 
-  // Rounds list opens dedicated viewer route in new tab without iframe, window.open, download attribute, or server imports
+  // Rounds list opens dedicated PDF viewer route in new tab without iframe, window.open, download= JSX attribute, or server imports
   assert.match(viewerSource, /^"use client";/m);
   assert.match(viewerSource, /href=\{`\/team\/documents\/\$\{doc\.id\}`\}/);
   assert.match(viewerSource, /rel="noopener noreferrer"/);
   assert.equal(viewerSource.includes("<iframe"), false);
   assert.equal(viewerSource.includes("window.open"), false);
   assert.equal(viewerSource.includes("window.alert"), false);
-  assert.equal(viewerSource.includes("download"), false);
+  assert.equal(viewerSource.includes("download="), false);
+  assert.match(viewerSource, /downloadParticipantExcelDocumentAction/);
   assert.equal(viewerSource.includes("team-portal"), false);
   assert.equal(viewerSource.includes("supabase/admin"), false);
   assert.equal(viewerSource.includes("SUPABASE_SERVICE_ROLE_KEY"), false);

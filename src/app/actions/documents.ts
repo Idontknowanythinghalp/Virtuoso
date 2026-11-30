@@ -299,7 +299,7 @@ export async function requestRoundDocumentUploadIntentAction(input: {
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
@@ -346,7 +346,7 @@ export async function finalizeRoundDocumentUploadAction(input: {
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
@@ -396,7 +396,7 @@ export async function requestRoundDocumentReplaceIntentAction(input: {
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
@@ -445,7 +445,7 @@ export async function finalizeRoundDocumentReplacementAction(input: {
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
@@ -490,7 +490,7 @@ export async function updateRoundDocumentTitleAction(
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
@@ -540,7 +540,7 @@ export async function removeRoundDocumentAction(
       return {
         ok: false,
         message:
-          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. PDF management requires admin configuration.",
+          "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Document management requires admin configuration.",
       };
     }
 
