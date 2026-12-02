@@ -52,8 +52,7 @@ export default async function AdminTeamSessionsPage({
         </h1>
         <p className="max-w-3xl text-sm leading-relaxed text-slate-600">
           Monitor live participant device sessions, reclaim abandoned login
-          slots under the 4-device limit, or force teams to sign out across all
-          devices.
+          slots under the 6-device limit, or kick out a team across all devices.
         </p>
       </section>
 
@@ -63,7 +62,8 @@ export default async function AdminTeamSessionsPage({
           className="rounded-lg border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-800"
         >
           Unable to load team sessions right now ({overviewRes.error}). Verify
-          that Stage 3B and Stage 4.5 database migrations have been applied.
+          that Stage 3B, Stage 4.5, and Stage 4.10 database migrations have been
+          applied.
         </div>
       ) : (
         <TeamSessionsManager

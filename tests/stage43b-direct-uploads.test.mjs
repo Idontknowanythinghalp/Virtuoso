@@ -949,7 +949,7 @@ test("Stage 4.3B (7) [Static Structural Check]: Body limit removed, actions/stor
   assert.match(clientUploadSource, /uploadToSignedUrl/);
 
   // UI panel uses direct browser upload and beforeunload guard, with no admin or preview exposure
-  assert.match(panelSource, /uploadPdfDirectToStorage/);
+  assert.match(panelSource, /uploadDocumentDirectToStorage/);
   assert.match(panelSource, /beforeunload/);
   assert.equal(panelSource.includes("uploadRoundDocumentAction"), false);
   assert.equal(panelSource.includes("replaceRoundDocumentAction"), false);

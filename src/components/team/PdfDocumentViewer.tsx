@@ -24,6 +24,7 @@ import {
   classifyPdfFetchFailure,
   computePdfPageLayout,
   hasPdfMagicHeader,
+  isDiscouragedPdfShortcut,
   type PdfPreviewFailureClassification,
 } from "@/lib/documents/pdf-preview";
 
@@ -330,10 +331,12 @@ function PdfPageSheet({
     <div
       ref={containerRef}
       data-pdf-page={pageNumber}
-      className="flex flex-col items-center gap-1.5"
+      className="flex select-none flex-col items-center gap-1.5"
     >
       <div
-        className="relative overflow-hidden rounded-sm border border-[#542525]/70 bg-white shadow-lg"
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
+        className="relative select-none overflow-hidden rounded-sm border border-[#542525]/70 bg-white shadow-lg"
         style={{
           width: `${placeholderLayout.cssWidth}px`,
           minHeight: `${placeholderLayout.cssHeight}px`,
@@ -341,8 +344,9 @@ function PdfPageSheet({
       >
         <canvas
           ref={canvasRef}
+          draggable={false}
           aria-label={`Page ${pageNumber} of ${totalPages}`}
-          className="block bg-white"
+          className="block select-none bg-white"
         />
 
         {isRendering && !pageError && !isRevoked ? (
@@ -386,6 +390,7 @@ export function PdfDocumentViewer({
   isRevoked = false,
   revokedMessage = null,
 }: PdfDocumentViewerProps) {
+  const viewerRootRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const visibilityMapRef = useRef<Map<number, number>>(new Map());
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -408,6 +413,7 @@ export function PdfDocumentViewer({
   const [loadFailure, setLoadFailure] =
     useState<PdfPreviewFailureClassification | null>(null);
   const [retryNonce, setRetryNonce] = useState<number>(0);
+  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null);
 
   const assignScrollRef = useCallback((node: HTMLDivElement | null) => {
     scrollContainerRef.current = node;
@@ -465,6 +471,39 @@ export function PdfDocumentViewer({
       visibilityMapRef,
     });
   }, [isRevoked]);
+
+  // Scoped PDF viewer interaction deterrent: discourage Ctrl/Cmd+S and Ctrl/Cmd+P while focused inside this viewer
+  useEffect(() => {
+    const rootNode = viewerRootRef.current;
+    if (!rootNode) return;
+
+    let clearNoticeTimer: number | null = null;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isDiscouragedPdfShortcut(event)) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setShortcutNotice(
+        "Read-only viewer: saving and printing are disabled for round documents.",
+      );
+      if (clearNoticeTimer !== null) {
+        window.clearTimeout(clearNoticeTimer);
+      }
+      clearNoticeTimer = window.setTimeout(() => {
+        setShortcutNotice(null);
+      }, 2500);
+    };
+
+    rootNode.addEventListener("keydown", handleKeyDown);
+    return () => {
+      rootNode.removeEventListener("keydown", handleKeyDown);
+      if (clearNoticeTimer !== null) {
+        window.clearTimeout(clearNoticeTimer);
+      }
+    };
+  }, []);
 
   // Fetch PDF bytes once per signed viewUrl and open via PDF.js without re-downloading on zoom/resize
   useEffect(() => {
@@ -646,9 +685,14 @@ export function PdfDocumentViewer({
   const zoomPercent = Math.round(zoomMultiplier * 100);
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded border border-[#542525] bg-[#190303]">
+    <div
+      ref={viewerRootRef}
+      tabIndex={-1}
+      onContextMenu={(e) => e.preventDefault()}
+      className="flex h-full min-h-0 flex-col overflow-hidden rounded border border-[#542525] bg-[#190303] focus:outline-none"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#542525] bg-[#2B0808] px-3 py-2 text-xs text-[#F5F0EC]">
-        <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums">
           {isRevoked ? (
             <span className="rounded border border-red-400/40 bg-[#350A0A] px-2 py-1 text-red-200">
               Access revoked
@@ -662,6 +706,15 @@ export function PdfDocumentViewer({
               {isLoadingDoc ? "Preparing preview..." : "Preview status"}
             </span>
           )}
+          {shortcutNotice && !isRevoked ? (
+            <span
+              role="status"
+              aria-live="polite"
+              className="font-sans text-[11px] text-amber-200"
+            >
+              {shortcutNotice}
+            </span>
+          ) : null}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -716,7 +769,8 @@ export function PdfDocumentViewer({
       <div
         ref={assignScrollRef}
         aria-label={`PDF preview for ${title}`}
-        className="min-h-0 flex-1 overflow-auto p-2 sm:p-4"
+        onContextMenu={(e) => e.preventDefault()}
+        className="min-h-0 flex-1 select-none overflow-auto p-2 sm:p-4"
       >
         {isRevoked ? (
           <div

@@ -52,12 +52,16 @@ const TEAM_ROW_2 = "99990000-0000-4000-8000-000000000002";
 const TEAM_ROW_3 = "99990000-0000-4000-8000-000000000003";
 const TEAM_ROW_4 = "99990000-0000-4000-8000-000000000004";
 const TEAM_ROW_5 = "99990000-0000-4000-8000-000000000005";
+const TEAM_ROW_6 = "99990000-0000-4000-8000-000000000006";
+const TEAM_ROW_7 = "99990000-0000-4000-8000-000000000007";
 
 const AUTH_SESS_1 = "11110000-0000-4000-8000-000000000001";
 const AUTH_SESS_2 = "11110000-0000-4000-8000-000000000002";
 const AUTH_SESS_3 = "11110000-0000-4000-8000-000000000003";
 const AUTH_SESS_4 = "11110000-0000-4000-8000-000000000004";
 const AUTH_SESS_5 = "11110000-0000-4000-8000-000000000005";
+const AUTH_SESS_6 = "11110000-0000-4000-8000-000000000006";
+const AUTH_SESS_7 = "11110000-0000-4000-8000-000000000007";
 
 const NOW = "2026-11-27T12:00:00Z";
 const PAST = "2026-11-27T10:00:00Z";
@@ -153,7 +157,7 @@ test("Stage 4.5 (1) [Executed]: Only active Super Admins are authorized for Team
 test("Stage 4.5 (2) [Executed]: Team overview payload sanitization, search filtering, status filtering, and summary totals work accurately", () => {
   const sanitized = sanitizeTeamSessionOverviewPayload({
     generated_at: NOW,
-    max_sessions: 4,
+    max_sessions: 6,
     teams: [
       {
         contingent_id: CONTINGENT_A,
@@ -164,7 +168,7 @@ test("Stage 4.5 (2) [Executed]: Team overview payload sanitization, search filte
         has_team_account: true,
         team_account_is_active: true,
         active_session_count: 2,
-        max_sessions: 4,
+        max_sessions: 6,
         expired_unpruned_count: 1,
         total_session_count: 4,
         most_recent_active_at: NOW,
@@ -181,7 +185,7 @@ test("Stage 4.5 (2) [Executed]: Team overview payload sanitization, search filte
         has_team_account: true,
         team_account_is_active: true,
         active_session_count: 0,
-        max_sessions: 4,
+        max_sessions: 6,
         expired_unpruned_count: 0,
         total_session_count: 1,
         most_recent_active_at: null,
@@ -308,7 +312,7 @@ test("Stage 4.5 (3) [Executed]: Session detail classification distinguishes Acti
     contingent_is_active: true,
     team_account_is_active: true,
     active_session_count: 1,
-    max_sessions: 4,
+    max_sessions: 6,
     sessions: [
       {
         session_id: TEAM_ROW_1,
@@ -360,7 +364,7 @@ test("Stage 4.5 (3) [Executed]: Session detail classification distinguishes Acti
 // 4. SINGLE-SESSION REVOCATION & IMMEDIATE ACCESS INVALIDATION
 // ============================================================================
 
-test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the target session immediately, preserves remaining devices, and frees a slot under the 4-device limit", async () => {
+test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the target session immediately, preserves remaining devices, and frees a slot under the 6-device limit", async () => {
   const account = makeAccount(TEAM_ACCOUNT_A, CONTINGENT_A, AUTH_USER_A, true);
   const authSessions = [
     AUTH_SESS_1,
@@ -368,6 +372,8 @@ test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the t
     AUTH_SESS_3,
     AUTH_SESS_4,
     AUTH_SESS_5,
+    AUTH_SESS_6,
+    AUTH_SESS_7,
   ].map((id) => ({ id, user_id: AUTH_USER_A, not_after: FUTURE }));
 
   let sessions = [
@@ -375,6 +381,8 @@ test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the t
     [TEAM_ROW_2, AUTH_SESS_2],
     [TEAM_ROW_3, AUTH_SESS_3],
     [TEAM_ROW_4, AUTH_SESS_4],
+    [TEAM_ROW_5, AUTH_SESS_5],
+    [TEAM_ROW_6, AUTH_SESS_6],
   ].map(([id, sid]) => ({
     id,
     team_account_id: TEAM_ACCOUNT_A,
@@ -470,8 +478,14 @@ test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the t
   });
   assert.deepEqual(revokedAccess, { isActive: false, contingentId: null });
 
-  // Sessions 1, 3, and 4 remain active
-  for (const activeSid of [AUTH_SESS_1, AUTH_SESS_3, AUTH_SESS_4]) {
+  // Sessions 1, 3, 4, 5, and 6 remain active
+  for (const activeSid of [
+    AUTH_SESS_1,
+    AUTH_SESS_3,
+    AUTH_SESS_4,
+    AUTH_SESS_5,
+    AUTH_SESS_6,
+  ]) {
     const okAccess = evaluateCurrentTeamSessionAccess({
       eligibility: {
         authUserId: AUTH_USER_A,
@@ -487,11 +501,11 @@ test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the t
     assert.equal(okAccess.isActive, true);
   }
 
-  // Freed slot allows 5th device login
+  // Freed slot allows 7th device login
   const newLogin = evaluateTeamSessionRegistration({
     eligibility: {
       authUserId: AUTH_USER_A,
-      jwtSessionId: AUTH_SESS_5,
+      jwtSessionId: AUTH_SESS_7,
       hasOrganiserProfile: false,
       teamAccount: account,
       contingentIsActive: true,
@@ -499,19 +513,19 @@ test("Stage 4.5 (4) [Executed]: Single-session revocation invalidates only the t
     sessions,
     authSessions,
     nowIso: NOW,
-    newSessionRowId: TEAM_ROW_5,
+    newSessionRowId: TEAM_ROW_7,
   });
   assert.equal(newLogin.ok, true);
   if (newLogin.ok) {
-    assert.equal(newLogin.activeSessionCount, 4);
+    assert.equal(newLogin.activeSessionCount, 6);
   }
 });
 
 // ============================================================================
-// 5. PER-TEAM LOG OUT ALL DEVICES & PRESERVATION OF CREDENTIALS / OTHER TEAMS
+// 5. PER-TEAM KICK OUT TEAM & PRESERVATION OF CREDENTIALS / OTHER TEAMS
 // ============================================================================
 
-test("Stage 4.5 (5) [Executed]: Log Out All Devices revokes all active sessions for that team simultaneously while preserving account and other teams", async () => {
+test("Stage 4.5 (5) [Executed]: Kick out team revokes all active sessions for that team simultaneously while preserving account and other teams", async () => {
   let teamASessions = [AUTH_SESS_1, AUTH_SESS_2].map((sid, idx) => ({
     id: idx === 0 ? TEAM_ROW_1 : TEAM_ROW_2,
     team_account_id: TEAM_ACCOUNT_A,
@@ -897,7 +911,8 @@ test("Stage 4.5 (8) [Structural]: CmsShell, /admin/team-sessions, TeamSessionsMa
   assert.equal(/\bwindow\.(alert|confirm|open)\b/.test(managerSrc), false);
   assert.equal(/<svg\b/i.test(managerSrc), false);
   assert.match(managerSrc, /from "lucide-react"/);
-  assert.match(managerSrc, /Log Out All Devices/);
+  assert.match(managerSrc, /Kick out team/);
+  assert.match(managerSrc, /Confirm Kick Out Team/);
   assert.match(managerSrc, /Log Out All Teams/);
   assert.match(managerSrc, /Revoke Session/);
   assert.match(managerSrc, /GLOBAL_LOGOUT_CONFIRMATION_PHRASE/);

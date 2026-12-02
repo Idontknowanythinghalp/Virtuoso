@@ -57,11 +57,14 @@ There are **14 SQL files** in `supabase/migrations/`. Pay special attention to f
 | 7 | `202611210006_fix_event_wide_codename_functions.sql` | **Apply** | Fixes `v_round` assignment in `assign_event_codenames()` and `upsert_entry_codename()` for `event_wide` audit logging. |
 | 8 | `202611220007_stage2c_round_release_management.sql` | **Apply** | Adds `duration_minutes` (`1`–`1440`) and `'closed'` status to `rounds`; creates `public.round_release_sessions`, `get_db_server_timestamp()`, `is_round_currently_live_for_teams()`, and `configure_round_duration` / `release_round` / `close_round_release` / `reopen_round_release` / `reconcile_expired_round_release`. |
 | 9 | `202611220008_stage3a_overall_leaderboard.sql` | **Apply** | Creates `public.leaderboard_entries`, `validate_leaderboard_entry_integrity()`, notes/position checks, and initial leaderboard RPCs (later superseded by `0013`). |
-| 10 | `202611240009_stage3b1_team_accounts.sql` | **Apply** | Creates `public.team_accounts` and `public.team_sessions` (4-session limit), mutual-exclusion triggers vs `profiles`, deactivation revocation triggers, JWT helpers, and `register_team_session()` / `revoke_current_team_session()`. |
+| 10 | `202611240009_stage3b1_team_accounts.sql` | **Apply** | Creates `public.team_accounts` and `public.team_sessions` (initial 4-session limit, raised to 6 in `0016`), mutual-exclusion triggers vs `profiles`, deactivation revocation triggers, JWT helpers, and `register_team_session()` / `revoke_current_team_session()`. |
 | 11 | `202611250010_stage3b3_team_account_operations.sql` | **Apply** | Creates Super Admin team-account RPCs (`assert_team_admin_actor`, `admin_preflight_team_account_creation`, `admin_create_team_account`, `admin_resolve_active_team_account`, `admin_record_team_password_reset`, `admin_set_team_account_active`, `admin_list_team_sessions`, `admin_revoke_team_session`, `admin_revoke_all_team_sessions`). |
 | 12 | `202611260011_stage43a_competition_documents.sql` | **Apply** | Authoritative `public.competition_documents` table, Super Admin-only RLS, private `competition-documents` Storage bucket (`26214400` bytes, `application/pdf`), and restrictive `storage.objects` deny policies for `anon` / `authenticated`. |
 | 13 | `202611270012_stage44d_leaderboard_publication.sql` | **Apply** | Creates `public.leaderboard_publications`, Super Admin-only `publish_event_leaderboard()` & `unpublish_event_leaderboard()`, and initial `get_participant_leaderboards_for_contingent()`. |
 | 14 | `202611270013_stage44e_numeric_leaderboard_snapshots.sql` | **Apply** | Adds `score numeric(16,4)` to `leaderboard_entries` (making `position` / `display_value` nullable), creates `public.leaderboard_published_entries` immutable snapshot table, revokes legacy `add_leaderboard_entry` / `update_leaderboard_entry`, adds `add_numeric_leaderboard_entry` / `update_numeric_leaderboard_entry`, and updates `publish_event_leaderboard`, `unpublish_event_leaderboard`, and `get_participant_leaderboards_for_contingent`. |
+| 15 | `202611270014_stage45_team_session_management.sql` | **Apply** | Adds Super Admin team session overview (`admin_list_team_session_overviews`), detail inspection (`admin_get_team_session_details`), and competition-wide emergency logout (`admin_revoke_all_teams_sessions`). |
+| 16 | `202611300015_stage49_excel_competition_documents.sql` | **Apply** | Extends `competition_documents` and private Storage bucket MIME support for Excel workbooks (`.xlsx`, `.xls`). |
+| 17 | `202612010016_stage410_six_concurrent_sessions.sql` | **Apply** | Additive Stage 4.10 update raising concurrent device session cap from 4 to 6 in `register_team_session()`, `admin_list_team_session_overviews()`, and `admin_get_team_session_details()`. |
 
 > **Why `202611160004_stage2b_data_operations.sql` must be skipped on fresh setups:** Both `202611170004` (`registration_imports`) and `202611260011` (`competition_documents`) use `CREATE TABLE IF NOT EXISTS`. If `202611160004` runs first, it creates incompatible legacy column layouts (`file_name` instead of `source_filename` on `registration_imports`; nullable `round_id` without `status`/`original_filename`/`storage_object_path` on `competition_documents`), causing subsequent index and constraint statements in `202611170004` and `202611260011` to fail.
 
@@ -86,6 +89,9 @@ Never reset an existing database as part of normal setup or updates. Apply migra
    - `202611260011_stage43a_competition_documents.sql`
    - `202611270012_stage44d_leaderboard_publication.sql`
    - `202611270013_stage44e_numeric_leaderboard_snapshots.sql`
+   - `202611270014_stage45_team_session_management.sql`
+   - `202611300015_stage49_excel_competition_documents.sql`
+   - `202612010016_stage410_six_concurrent_sessions.sql`
 2. On an **already-running** database, check which migrations have already been applied and run only the newer unapplied migration files in chronological order.
 
 ---
@@ -112,7 +118,7 @@ Never reset an existing database as part of normal setup or updates. Apply migra
   - `public.leaderboard_published_entries` (FK → `events`, `contingents`): Immutable published snapshot rows (`rank`, `score`, `published_at`, `published_by`), populated atomically using `rank() OVER (ORDER BY score DESC NULLS LAST)`.
 - **Team Portal & Documents**
   - `public.team_accounts` (`id` FK → `auth.users`, unique FK → `contingents`): Participant team credentials link (`contingent_code`, `is_active`, `password_updated_at`).
-  - `public.team_sessions` (FK → `team_accounts`, `contingents`): Tracks device sessions (`session_id`, `expires_at`, `revoked_at`, `revoke_reason`). Maximum 4 active non-expired, unrevoked sessions per `team_account_id`.
+  - `public.team_sessions` (FK → `team_accounts`, `contingents`): Tracks device sessions (`session_id`, `expires_at`, `revoked_at`, `revoke_reason`). Maximum 6 active non-expired, unrevoked sessions per `team_account_id` (updated from 4 in migration `0016`).
   - `public.competition_documents` (FK → `(round_id, event_id)` → `rounds`): Private PDF document records (`title`, `original_filename`, `storage_bucket`, `storage_object_path`, `file_size_bytes`, `mime_type`, `status`: `active` | `archived`).
 
 ---
@@ -130,7 +136,7 @@ Never reset an existing database as part of normal setup or updates. Apply migra
 | `add_numeric_leaderboard_entry(...)`, `update_numeric_leaderboard_entry(...)`, `remove_leaderboard_entry(...)` | Draft numeric score CRUD (legacy `add_leaderboard_entry` and `update_leaderboard_entry` were revoked in `0013`) |
 | `publish_event_leaderboard(...)`, `unpublish_event_leaderboard(...)` | Super Admin-only atomic snapshot publishing (computes `1, 1, 3` ranks via SQL `rank()`) and unpublishing |
 | `get_participant_leaderboards_for_contingent(uuid)` | `service_role`-only RPC returning published leaderboard snapshots for a contingent's eligible active/archived events |
-| `register_team_session(...)`, `revoke_current_team_session(...)`, `is_active_team_session()`, `current_team_contingent_id()` | Concurrent 4-session enforcement and JWT `virtuoso_session_id` verification |
+| `register_team_session(...)`, `revoke_current_team_session(...)`, `is_active_team_session()`, `current_team_contingent_id()` | Concurrent 6-session enforcement and JWT `virtuoso_session_id` verification |
 | `admin_*` team RPCs (`admin_create_team_account`, `admin_set_team_account_active`, `admin_list_team_sessions`, `admin_revoke_team_session`, `admin_revoke_all_team_sessions`, etc.) | Super Admin operations invoked by `npm run team:admin` (`scripts/team-account-cli.mjs`) |
 
 ---
@@ -181,7 +187,7 @@ VALUES (
 ## 10. Team Authentication & Session Management
 
 - **Synthetic Auth Identity:** Team accounts do not use participant email addresses for login. Each team account uses an internal synthetic Supabase Auth email (`team-<team_account_id>@team.virtuoso.invalid`), while participants sign in at `/team/login` with their **Contingent Team Code** and password.
-- **Session Cap (Max 4 Devices):** `register_team_session(...)` issues a `virtuoso_session_id` stored in Supabase Auth `user_metadata` and `public.team_sessions`, enforcing a strict limit of **4 concurrent active sessions** per team account without auto-evicting existing devices.
+- **Session Cap (Max 6 Devices):** `register_team_session(...)` issues a `virtuoso_session_id` stored in Supabase Auth `user_metadata` and `public.team_sessions`, enforcing a strict limit of **6 concurrent active sessions** per team account without auto-evicting existing devices.
 - **Automatic Revocation:** Deactivating a team account or its parent contingent triggers automatic session revocation (`revoke_team_sessions_on_deactivation`, `revoke_team_sessions_on_contingent_deactivation`).
 - **Admin CLI:** Manage team credentials and device slots locally with:
   ```bash
@@ -217,5 +223,5 @@ VALUES (
 - **Errors creating `registration_imports` or `competition_documents` constraints:** The legacy `202611160004_stage2b_data_operations.sql` draft was likely run before `202611170004` or `202611260011`. Do not run `202611160004` on fresh setups; reconcile the legacy table columns manually before re-running `202611170004` / `202611260011`.
 - **"Server is missing `SUPABASE_SERVICE_ROLE_KEY`" / Team login or PDF upload fails:** Verify `SUPABASE_SERVICE_ROLE_KEY` is set in `.env.local` (locally) and Vercel server environment variables (production), without a `NEXT_PUBLIC_` prefix.
 - **"Organiser accounts cannot access team routes" on `/team/login`:** Organisers and team accounts cannot share a browser session simultaneously. Sign out of the Organiser CMS or use a private/incognito browser window when testing the Team Portal.
-- **"Maximum 4 active device sessions reached" on team sign-in:** An existing device must sign out via the Team Portal, or a Super Admin must inspect and revoke a slot using `npm run team:admin sessions` / `revoke-session`.
+- **"Maximum 6 active device sessions reached" on team sign-in:** An existing device must sign out via the Team Portal, or a Super Admin must inspect and revoke a slot via `/admin/team-sessions` or `npm run team:admin sessions` / `revoke-session`.
 - **Participant sees "No active rounds" or missing PDFs:** Verify the event status is `active`, the contingent's `event_entries.status` is `registered` or `checked_in`, the round has an open unexpired `round_release_sessions` window (`status = 'live'`), and any PDFs are marked `status = 'active'` on that round.

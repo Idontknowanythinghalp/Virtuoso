@@ -37,6 +37,8 @@ const SESSION_2 = "11110000-0000-4000-8000-000000000002";
 const SESSION_3 = "11110000-0000-4000-8000-000000000003";
 const SESSION_4 = "11110000-0000-4000-8000-000000000004";
 const SESSION_5 = "11110000-0000-4000-8000-000000000005";
+const SESSION_6 = "11110000-0000-4000-8000-000000000006";
+const SESSION_7 = "11110000-0000-4000-8000-000000000007";
 
 const NOW = "2026-11-24T12:00:00Z";
 const FUTURE = "2026-11-24T18:00:00Z";
@@ -118,16 +120,29 @@ test("Stage 3B.1 (2) [Executed]: Team account eligibility rejects unauthenticate
   );
 });
 
-test("Stage 3B.1 (3) [Executed]: Up to 4 simultaneous sessions register cleanly and the 5th device is rejected without evicting existing sessions", () => {
-  assert.equal(MAX_TEAM_CONCURRENT_SESSIONS, 4);
+test("Stage 3B.1 (3) [Executed]: Up to 6 simultaneous sessions register cleanly and the 7th device is rejected without evicting existing sessions", () => {
+  assert.equal(MAX_TEAM_CONCURRENT_SESSIONS, 6);
 
-  const authSessions = [SESSION_1, SESSION_2, SESSION_3, SESSION_4, SESSION_5].map(
-    (id) => ({ id, user_id: AUTH_USER_A, not_after: FUTURE }),
-  );
+  const authSessions = [
+    SESSION_1,
+    SESSION_2,
+    SESSION_3,
+    SESSION_4,
+    SESSION_5,
+    SESSION_6,
+    SESSION_7,
+  ].map((id) => ({ id, user_id: AUTH_USER_A, not_after: FUTURE }));
 
   let sessions = [];
 
-  for (const [idx, sid] of [SESSION_1, SESSION_2, SESSION_3, SESSION_4].entries()) {
+  for (const [idx, sid] of [
+    SESSION_1,
+    SESSION_2,
+    SESSION_3,
+    SESSION_4,
+    SESSION_5,
+    SESSION_6,
+  ].entries()) {
     const res = evaluateTeamSessionRegistration({
       eligibility: makeEligibility({ jwtSessionId: sid }),
       sessions,
@@ -138,7 +153,7 @@ test("Stage 3B.1 (3) [Executed]: Up to 4 simultaneous sessions register cleanly 
     assert.equal(res.ok, true);
     assert.equal(res.operation, "registered");
     assert.equal(res.activeSessionCount, idx + 1);
-    assert.equal(res.maxSessions, 4);
+    assert.equal(res.maxSessions, 6);
     sessions = res.sessions;
   }
 
@@ -151,30 +166,43 @@ test("Stage 3B.1 (3) [Executed]: Up to 4 simultaneous sessions register cleanly 
   });
   assert.equal(refresh.ok, true);
   assert.equal(refresh.operation, "refreshed");
-  assert.equal(refresh.activeSessionCount, 4);
+  assert.equal(refresh.activeSessionCount, 6);
   sessions = refresh.sessions;
 
-  // 5th concurrent session MUST be rejected and all 4 existing sessions remain unrevoked
-  const fifth = evaluateTeamSessionRegistration({
-    eligibility: makeEligibility({ jwtSessionId: SESSION_5 }),
+  // 7th concurrent session MUST be rejected and all 6 existing sessions remain unrevoked
+  const seventh = evaluateTeamSessionRegistration({
+    eligibility: makeEligibility({ jwtSessionId: SESSION_7 }),
     sessions,
     authSessions,
     nowIso: "2026-11-24T12:06:00Z",
   });
-  assert.equal(fifth.ok, false);
-  assert.equal(fifth.reason, "max_concurrent_sessions_reached");
+  assert.equal(seventh.ok, false);
+  assert.equal(seventh.reason, "max_concurrent_sessions_reached");
   assert.equal(
-    fifth.sessions.filter((s) => s.revoked_at === null).length,
-    4,
+    seventh.sessions.filter((s) => s.revoked_at === null).length,
+    6,
   );
 });
 
-test("Stage 3B.1 (4) [Executed]: Logging out current session revokes only that session, preserves other 3 sessions, rejects revoked reuse, and frees the 4th slot", () => {
-  const authSessions = [SESSION_1, SESSION_2, SESSION_3, SESSION_4, SESSION_5].map(
-    (id) => ({ id, user_id: AUTH_USER_A, not_after: null }),
-  );
+test("Stage 3B.1 (4) [Executed]: Logging out current session revokes only that session, preserves other 5 sessions, rejects revoked reuse, and frees the 6th slot", () => {
+  const authSessions = [
+    SESSION_1,
+    SESSION_2,
+    SESSION_3,
+    SESSION_4,
+    SESSION_5,
+    SESSION_6,
+    SESSION_7,
+  ].map((id) => ({ id, user_id: AUTH_USER_A, not_after: null }));
 
-  let sessions = [SESSION_1, SESSION_2, SESSION_3, SESSION_4].map((sid, i) => ({
+  let sessions = [
+    SESSION_1,
+    SESSION_2,
+    SESSION_3,
+    SESSION_4,
+    SESSION_5,
+    SESSION_6,
+  ].map((sid, i) => ({
     id: `row-${i + 1}`,
     team_account_id: TEAM_ACCOUNT_A,
     contingent_id: CONTINGENT_A,
@@ -216,8 +244,14 @@ test("Stage 3B.1 (4) [Executed]: Logging out current session revokes only that s
   assert.equal(reuseRevoked.ok, false);
   assert.equal(reuseRevoked.reason, "session_revoked");
 
-  // Devices 1, 3, and 4 remain active
-  for (const activeSid of [SESSION_1, SESSION_3, SESSION_4]) {
+  // Devices 1, 3, 4, 5, and 6 remain active
+  for (const activeSid of [
+    SESSION_1,
+    SESSION_3,
+    SESSION_4,
+    SESSION_5,
+    SESSION_6,
+  ]) {
     const check = evaluateCurrentTeamSessionAccess({
       eligibility: makeEligibility({ jwtSessionId: activeSid }),
       sessions,
@@ -228,16 +262,16 @@ test("Stage 3B.1 (4) [Executed]: Logging out current session revokes only that s
     assert.equal(check.contingentId, CONTINGENT_A);
   }
 
-  // Device 5 can now register cleanly into the freed slot
-  const fifthAfterLogout = evaluateTeamSessionRegistration({
-    eligibility: makeEligibility({ jwtSessionId: SESSION_5 }),
+  // Device 7 can now register cleanly into the freed slot
+  const seventhAfterLogout = evaluateTeamSessionRegistration({
+    eligibility: makeEligibility({ jwtSessionId: SESSION_7 }),
     sessions,
     authSessions,
     nowIso: "2026-11-24T12:12:00Z",
-    newSessionRowId: "row-5",
+    newSessionRowId: "row-7",
   });
-  assert.equal(fifthAfterLogout.ok, true);
-  assert.equal(fifthAfterLogout.activeSessionCount, 4);
+  assert.equal(seventhAfterLogout.ok, true);
+  assert.equal(seventhAfterLogout.activeSessionCount, 6);
 });
 
 test("Stage 3B.1 (5) [Executed]: Expired or vanished auth.sessions rows are pruned as auth_session_expired during registration", () => {

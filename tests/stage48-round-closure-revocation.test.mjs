@@ -18,6 +18,18 @@ import {
   ALLOWED_COMPETITION_DOCUMENT_MIME,
   COMPETITION_DOCUMENTS_BUCKET,
 } from "../src/lib/documents/validation.ts";
+import {
+  isDiscouragedPdfShortcut,
+} from "../src/lib/documents/pdf-preview.ts";
+import {
+  TEAM_ROUNDS_ACTIVE_POLL_INTERVAL_MS,
+  TEAM_ROUNDS_IDLE_POLL_INTERVAL_MS,
+  TEAM_ROUNDS_SYNC_ERROR_MESSAGE,
+  computeRemainingRoundSeconds,
+  createTeamRoundsSyncController,
+  diffClosedRounds,
+} from "../src/lib/competition/rounds-polling.ts";
+import { loadTeamCurrentRoundsSnapshotWithDeps } from "../src/lib/team-portal/rounds-sync.ts";
 
 const ROOT_DIR = process.cwd();
 
@@ -485,5 +497,349 @@ test("Stage 4.8 (3) [Static & Security Audit]: Viewer polling, terminal revocati
         `Unexpected Stage 4.8 migration file: ${file}`,
       );
     }
+  }
+});
+
+test("Stage 4.8 (4) [Unit Test]: loadTeamCurrentRoundsSnapshotWithDeps enforces DB window timestamps, strips storage paths, skips extra queries when empty, and detects round closure/reopen", async () => {
+  let openSessionActive = true;
+  let secondaryLookups = 0;
+
+  const baseDeps = {
+    async getDbServerTimestamp() {
+      return { timestampIso: DB_NOW_ISO, error: null };
+    },
+    async findOpenReleaseSessions() {
+      return {
+        rows: openSessionActive
+          ? [makeSession({ round_id: ROUND_OPEN, session_number: 2 })]
+          : [],
+        error: null,
+      };
+    },
+    async findActiveEventsByIds() {
+      secondaryLookups += 1;
+      return {
+        rows: [
+          {
+            id: EVENT_ACTIVE,
+            code: "FIN-01",
+            name: "Corporate Finance",
+            status: "active",
+          },
+        ],
+        error: null,
+      };
+    },
+    async findDeployedRoundsByIds() {
+      secondaryLookups += 1;
+      return {
+        rows: [
+          {
+            id: ROUND_OPEN,
+            event_id: EVENT_ACTIVE,
+            round_number: 1,
+            name: "Valuation Case",
+            description: "Analyze multiples.",
+            status: "deployed",
+            duration_minutes: 90,
+            is_locked: false,
+          },
+        ],
+        error: null,
+      };
+    },
+    async findActiveDocumentsForRounds() {
+      secondaryLookups += 1;
+      return {
+        rows: [
+          {
+            ...makeAccessDocRow({ id: DOC_ROUND_OPEN, round_id: ROUND_OPEN }),
+            title: "Case Pack",
+            file_size_bytes: 1_200_000,
+            created_at: STARTED_PAST,
+            updated_at: STARTED_PAST,
+          },
+        ],
+        error: null,
+      };
+    },
+  };
+
+  const openRes = await loadTeamCurrentRoundsSnapshotWithDeps(
+    CONTINGENT_ALPHA,
+    baseDeps,
+  );
+  assert.equal(openRes.ok, true);
+  if (openRes.ok) {
+    assert.equal(openRes.dbServerNowIso, DB_NOW_ISO);
+    assert.equal(openRes.rounds.length, 1);
+    assert.equal(openRes.rounds[0].startedAt, STARTED_PAST);
+    assert.equal(openRes.rounds[0].expiresAt, EXPIRES_FUTURE);
+    assert.equal(openRes.rounds[0].documents.length, 1);
+    assert.equal(openRes.rounds[0].documents[0].title, "Case Pack");
+
+    const serialized = JSON.stringify(openRes);
+    assert.equal(serialized.includes("storage_object_path"), false);
+    assert.equal(serialized.includes("storage_bucket"), false);
+    assert.equal(serialized.includes("session_number"), false);
+    assert.equal(serialized.includes("sessionNumber"), false);
+  }
+
+  // Countdown helper stays server-anchored and clamps cleanly to zero
+  const serverNowMs = Date.parse(DB_NOW_ISO);
+  assert.equal(
+    computeRemainingRoundSeconds({
+      serverNowMs,
+      expiresAtIso: EXPIRES_FUTURE,
+      elapsedPerfMs: 0,
+    }),
+    3600,
+  );
+  assert.equal(
+    computeRemainingRoundSeconds({
+      serverNowMs,
+      expiresAtIso: EXPIRES_FUTURE,
+      elapsedPerfMs: 12_500,
+    }),
+    3588,
+  );
+  assert.equal(
+    computeRemainingRoundSeconds({
+      serverNowMs,
+      expiresAtIso: EXPIRES_FUTURE,
+      elapsedPerfMs: 4_000_000,
+    }),
+    0,
+  );
+
+  // When no sessions are open, secondary event/round/document queries are skipped completely
+  secondaryLookups = 0;
+  openSessionActive = false;
+  const closedRes = await loadTeamCurrentRoundsSnapshotWithDeps(
+    CONTINGENT_ALPHA,
+    baseDeps,
+  );
+  assert.deepEqual(closedRes, {
+    ok: true,
+    dbServerNowIso: DB_NOW_ISO,
+    rounds: [],
+    documentsLoadError: null,
+  });
+  assert.equal(secondaryLookups, 0);
+
+  if (openRes.ok && closedRes.ok) {
+    const diff = diffClosedRounds(openRes.rounds, closedRes.rounds);
+    assert.deepEqual(diff, [
+      {
+        roundId: ROUND_OPEN,
+        eventCode: "FIN-01",
+        roundNumber: 1,
+        roundName: "Valuation Case",
+      },
+    ]);
+  }
+});
+
+test("Stage 4.8 (5) [Unit Test]: createTeamRoundsSyncController handles closure, reopening, urgent expiry coalescing, network failure resilience, and terminal auth stop", async () => {
+  const events = [];
+  let mode = "open";
+  let resolveSlowPoll;
+
+  const controller = createTeamRoundsSyncController({
+    async fetchSnapshot() {
+      if (mode === "slow") {
+        return new Promise((resolve) => {
+          resolveSlowPoll = resolve;
+        });
+      }
+      if (mode === "error") {
+        throw new Error("Network timeout");
+      }
+      if (mode === "auth_end") {
+        return {
+          ok: false,
+          reason: "invalid_team_session",
+          message: "Session ended.",
+        };
+      }
+      if (mode === "closed") {
+        return {
+          ok: true,
+          dbServerNowIso: DB_NOW_ISO,
+          rounds: [],
+          documentsLoadError: null,
+        };
+      }
+      return {
+        ok: true,
+        dbServerNowIso: DB_NOW_ISO,
+        rounds: [
+          {
+            roundId: ROUND_OPEN,
+            eventId: EVENT_ACTIVE,
+            eventCode: "FIN-01",
+            eventName: "Corporate Finance",
+            roundNumber: 1,
+            roundName: "Valuation Case",
+            roundDescription: null,
+            startedAt: STARTED_PAST,
+            expiresAt: EXPIRES_FUTURE,
+            documents: [],
+          },
+        ],
+        documentsLoadError: null,
+      };
+    },
+    onSynced(payload) {
+      events.push({ type: "synced", count: payload.rounds.length, source: payload.source });
+    },
+    onTransientError(payload) {
+      events.push({ type: "transient_error", message: payload.message, source: payload.source });
+    },
+    onTerminalAuthError(payload) {
+      events.push({ type: "auth_error", reason: payload.reason });
+    },
+  });
+
+  // 1. Transient error never marks rounds closed/open and recovers cleanly
+  mode = "error";
+  assert.equal(await controller.syncNow("poll"), "error");
+  assert.equal(events[0].type, "transient_error");
+  assert.equal(events[0].message, TEAM_ROUNDS_SYNC_ERROR_MESSAGE);
+  assert.equal(controller.isAuthStopped(), false);
+
+  // 2. Urgent expiry check arriving during slow in-flight poll triggers immediate follow-up sync
+  mode = "slow";
+  const slowPromise = controller.syncNow("poll");
+  assert.equal(controller.isInFlight(), true);
+  assert.equal(await controller.syncNow("expiry"), "skipped");
+
+  mode = "closed";
+  resolveSlowPoll({
+    ok: true,
+    dbServerNowIso: DB_NOW_ISO,
+    rounds: [],
+    documentsLoadError: null,
+  });
+  assert.equal(await slowPromise, "synced");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(
+    events.some((e) => e.type === "synced" && e.source === "expiry"),
+    true,
+  );
+
+  // 3. Reopening a round re-delivers active rounds automatically
+  mode = "open";
+  assert.equal(await controller.syncNow("poll"), "synced");
+  assert.equal(events[events.length - 1].count, 1);
+
+  // 4. Terminal auth error stops further polling
+  mode = "auth_end";
+  assert.equal(await controller.syncNow("poll"), "auth_error");
+  assert.equal(controller.isAuthStopped(), true);
+  assert.equal(await controller.syncNow("poll"), "stopped");
+});
+
+test("Stage 4.8 (6) [Unit Test]: isDiscouragedPdfShortcut blocks Ctrl/Cmd+S and Ctrl/Cmd+P without blocking zoom or navigation keys", () => {
+  assert.equal(isDiscouragedPdfShortcut({ key: "s", ctrlKey: true }), true);
+  assert.equal(isDiscouragedPdfShortcut({ key: "S", metaKey: true }), true);
+  assert.equal(isDiscouragedPdfShortcut({ key: "p", ctrlKey: true }), true);
+  assert.equal(isDiscouragedPdfShortcut({ key: "P", metaKey: true }), true);
+
+  assert.equal(isDiscouragedPdfShortcut({ key: "s", ctrlKey: true, altKey: true }), false);
+  assert.equal(isDiscouragedPdfShortcut({ key: "+", ctrlKey: true }), false);
+  assert.equal(isDiscouragedPdfShortcut({ key: "-", metaKey: true }), false);
+  assert.equal(isDiscouragedPdfShortcut({ key: "ArrowDown" }), false);
+  assert.equal(isDiscouragedPdfShortcut({ key: "PageDown" }), false);
+  assert.equal(isDiscouragedPdfShortcut({ key: "s" }), false);
+});
+
+test("Stage 4.8 (7) [Static & Security Audit]: /team/rounds auto-closure sync, live countdown, and scoped PDF viewer restrictions do not leak globally across CMS", () => {
+  const roundsPageSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/app/team/rounds/page.tsx"),
+    "utf8",
+  );
+  const roundsManagerSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/components/team/ParticipantRoundsManager.tsx"),
+    "utf8",
+  );
+  const roundsActionSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/app/actions/team-rounds.ts"),
+    "utf8",
+  );
+  const roundsReadSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/lib/team-portal/rounds-read.ts"),
+    "utf8",
+  );
+  const pdfViewerSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/components/team/PdfDocumentViewer.tsx"),
+    "utf8",
+  );
+  const dedicatedClientSource = fs.readFileSync(
+    path.join(ROOT_DIR, "src/components/team/DedicatedPdfViewerClient.tsx"),
+    "utf8",
+  );
+
+  assert.equal(
+    TEAM_ROUNDS_ACTIVE_POLL_INTERVAL_MS >= 3_000 &&
+      TEAM_ROUNDS_ACTIVE_POLL_INTERVAL_MS <= 5_000,
+    true,
+  );
+  assert.equal(
+    TEAM_ROUNDS_IDLE_POLL_INTERVAL_MS >= 3_000 &&
+      TEAM_ROUNDS_IDLE_POLL_INTERVAL_MS <= 10_000,
+    true,
+  );
+
+  // Rounds sync action & server reader enforce auth + DB server time without signed URLs
+  assert.match(roundsActionSource, /^"use server";/m);
+  assert.match(roundsActionSource, /requireActiveTeamForAction/);
+  assert.match(roundsActionSource, /loadTeamCurrentRoundsSnapshotForTeam/);
+  assert.equal(roundsReadSource.includes("createSignedUrl"), false);
+
+  // Rounds page wires ParticipantRoundsManager and ParticipantRoundsManager implements countdown + polling + network resilience
+  assert.match(roundsPageSource, /ParticipantRoundsManager/);
+  assert.match(roundsPageSource, /loadTeamRoundWindowsForVisibleRounds/);
+  assert.match(roundsManagerSource, /^"use client";/m);
+  assert.match(roundsManagerSource, /syncTeamCurrentRoundsAction/);
+  assert.match(roundsManagerSource, /createTeamRoundsSyncController/);
+  assert.match(roundsManagerSource, /formatRemainingCountdown/);
+  assert.match(roundsManagerSource, /computeRemainingRoundSeconds/);
+  assert.match(roundsManagerSource, /performance\.now\(\)/);
+  assert.match(roundsManagerSource, /visibilitychange/);
+  assert.match(roundsManagerSource, /Checking round status/);
+  assert.match(roundsManagerSource, /Round Closed/);
+  assert.match(roundsManagerSource, /controller\.stop\(\)/);
+
+  // Scoped PDF viewer restrictions stay inside viewer components and clean up on unmount
+  assert.match(pdfViewerSource, /onContextMenu=\{\(e\) => e\.preventDefault\(\)\}/);
+  assert.match(pdfViewerSource, /isDiscouragedPdfShortcut/);
+  assert.match(pdfViewerSource, /removeEventListener\("keydown",\s*handleKeyDown\)/);
+  assert.match(pdfViewerSource, /select-none/);
+  assert.match(dedicatedClientSource, /onContextMenu=\{\(e\) => e\.preventDefault\(\)\}/);
+  assert.match(dedicatedClientSource, /removeEventListener\("keydown",\s*handleKeyDown\)/);
+
+  // Global CMS layouts must NOT globally disable right-click, shortcuts, or text selection
+  for (const globalFile of [
+    "src/app/layout.tsx",
+    "src/components/layout/CmsShell.tsx",
+    "src/components/team/TeamPortalShell.tsx",
+  ]) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, globalFile), "utf8");
+    assert.equal(
+      content.includes("onContextMenu"),
+      false,
+      `${globalFile} must not globally disable context menu`,
+    );
+    assert.equal(
+      content.includes("isDiscouragedPdfShortcut"),
+      false,
+      `${globalFile} must not globally intercept PDF shortcuts`,
+    );
+    assert.equal(
+      content.includes("select-none"),
+      false,
+      `${globalFile} must not globally disable text selection`,
+    );
   }
 });

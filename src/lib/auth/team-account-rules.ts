@@ -191,7 +191,7 @@ export type TeamSessionRegistrationEvalResult =
 
 /**
  * Pure reference model matching public.register_team_session() semantics for
- * deterministic unit testing (4-session cap, stale auth cleanup, no eviction).
+ * deterministic unit testing (6-session cap, stale auth cleanup, no eviction).
  */
 export function evaluateTeamSessionRegistration(
   input: TeamSessionRegistrationEvalInput,
@@ -598,7 +598,7 @@ export function evaluateReactivateContingent(input: {
 export const GENERIC_TEAM_LOGIN_ERROR = "Invalid team code or password." as const;
 
 export const TEAM_SESSION_LIMIT_ERROR =
-  "This team already has 4 active device sessions. Sign out from one of those devices before signing in here." as const;
+  "This team already has 6 active device sessions. Sign out from one of those devices before signing in here." as const;
 
 export const TEAM_UNAVAILABLE_ERROR =
   "Unable to verify team credentials right now. Please try again." as const;
@@ -718,8 +718,8 @@ export function mapRegisterTeamSessionError(
 ): string {
   const msg = errorMessage ?? "";
   if (
-    /maximum of 4 concurrent team sessions/i.test(msg) ||
-    /4 concurrent/i.test(msg)
+    /maximum of 6 concurrent team sessions/i.test(msg) ||
+    /6 concurrent/i.test(msg)
   ) {
     return TEAM_SESSION_LIMIT_ERROR;
   }

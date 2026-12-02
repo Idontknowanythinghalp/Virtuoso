@@ -924,6 +924,10 @@ export async function revokeTeamSessionWithDeps(params: {
     return { ok: false, error: codeCheck.error };
   }
 
+  if (!isValidUuid(params.operator.id)) {
+    return { ok: false, error: "Authenticated Super Admin session is required." };
+  }
+
   const sessionId = params.rawSessionId.trim().toLowerCase();
   if (!isValidUuid(sessionId)) {
     return {
@@ -991,6 +995,10 @@ export async function revokeAllTeamSessionsWithDeps(params: {
   const codeCheck = validateTeamCodeForAdmin(params.rawContingentCode);
   if (!codeCheck.ok) {
     return { ok: false, error: codeCheck.error };
+  }
+
+  if (!isValidUuid(params.operator.id)) {
+    return { ok: false, error: "Authenticated Super Admin session is required." };
   }
 
   const rpcRes = await params.deps.revokeAllTeamSessionsRpc({

@@ -4,10 +4,12 @@ import { TeamAuthError, requireActiveTeamForAction } from "@/lib/auth/team-guard
 import {
   checkParticipantDocumentAccessForTeam,
   issueParticipantDocumentViewUrl,
+  issueParticipantExcelDownloadUrl,
 } from "@/lib/team-portal/documents-read";
 import type {
   ParticipantDocumentAccessStatusResult,
   ParticipantDocumentViewResult,
+  ParticipantExcelDownloadResult,
 } from "@/types/competition";
 
 export async function viewParticipantRoundDocumentAction(
@@ -55,6 +57,57 @@ export async function viewParticipantRoundDocumentAction(
       ok: false,
       reason: "error",
       message: "Unable to open this document right now. Please try again.",
+    };
+  }
+}
+
+export async function downloadParticipantExcelDocumentAction(
+  documentId: string,
+): Promise<ParticipantExcelDownloadResult> {
+  try {
+    const team = await requireActiveTeamForAction();
+    return await issueParticipantExcelDownloadUrl(team, documentId);
+  } catch (err) {
+    if (err instanceof TeamAuthError) {
+      if (err.code === "unauthenticated") {
+        return {
+          ok: false,
+          reason: "unauthenticated",
+          message:
+            "Please sign in as a team to download competition workbooks.",
+        };
+      }
+      if (err.code === "organiser_forbidden") {
+        return {
+          ok: false,
+          reason: "organiser_forbidden",
+          message: "Organiser accounts cannot access participant documents.",
+        };
+      }
+      if (err.code === "invalid_team_session") {
+        return {
+          ok: false,
+          reason: "invalid_team_session",
+          message: "Your team session is no longer active. Please sign in again.",
+        };
+      }
+      return {
+        ok: false,
+        reason: "error",
+        message:
+          "Team workbook downloads are temporarily unavailable. Please contact a Virtuoso organiser.",
+      };
+    }
+
+    console.error(
+      "[team-documents-action] unexpected error preparing Excel download:",
+      err instanceof Error ? err.message : "Unknown error",
+    );
+    return {
+      ok: false,
+      reason: "error",
+      message:
+        "Unable to download this Excel workbook right now. Please try again.",
     };
   }
 }

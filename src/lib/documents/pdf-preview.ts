@@ -200,3 +200,20 @@ export function classifyPdfFetchFailure(params: {
     canRefreshLink: true,
   };
 }
+
+/**
+ * Returns true when a keydown event inside the dedicated PDF viewer matches
+ * Ctrl/Cmd+S (save) or Ctrl/Cmd+P (print).
+ */
+export function isDiscouragedPdfShortcut(event: {
+  key?: string | null;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+}): boolean {
+  if ((!event.ctrlKey && !event.metaKey) || event.altKey) {
+    return false;
+  }
+  const normalizedKey = (event.key ?? "").trim().toLowerCase();
+  return normalizedKey === "s" || normalizedKey === "p";
+}

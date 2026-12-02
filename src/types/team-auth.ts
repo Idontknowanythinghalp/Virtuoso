@@ -1,4 +1,4 @@
-export const MAX_TEAM_CONCURRENT_SESSIONS = 4 as const;
+export const MAX_TEAM_CONCURRENT_SESSIONS = 6 as const;
 
 export type TeamSessionRevocationReason =
   | "logout"

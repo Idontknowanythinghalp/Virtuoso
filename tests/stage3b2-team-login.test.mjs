@@ -247,17 +247,17 @@ test("Stage 3B.2 (2–6) [Mocked Unit Test]: Wrong team code, wrong password, mi
   assert.equal(inactiveContingent.calls.signInWithPassword.length, 0);
 });
 
-test("Stage 3B.2 (7) [Mocked Unit Test]: First 4 devices succeed and 5th device is rejected with user-friendly limit message + local sign-out cleanup", async () => {
+test("Stage 3B.2 (7) [Mocked Unit Test]: First 6 devices succeed and 7th device is rejected with user-friendly limit message + local sign-out cleanup", async () => {
   let activeDevices = 0;
 
   const { deps, calls } = createLoginDeps({
     async registerTeamSession() {
       calls.registerTeamSession += 1;
-      if (activeDevices >= 4) {
+      if (activeDevices >= 6) {
         return {
           contingentId: null,
           error:
-            "Maximum of 4 concurrent team sessions reached. Log out from an existing device before signing in.",
+            "Maximum of 6 concurrent team sessions reached. Log out from an existing device before signing in.",
         };
       }
       activeDevices += 1;
@@ -265,8 +265,8 @@ test("Stage 3B.2 (7) [Mocked Unit Test]: First 4 devices succeed and 5th device 
     },
   });
 
-  // Devices 1..4 succeed without triggering local sign-out
-  for (let i = 1; i <= 4; i += 1) {
+  // Devices 1..6 succeed without triggering local sign-out
+  for (let i = 1; i <= 6; i += 1) {
     const res = await authenticateTeamWithDeps({
       rawTeamCode: "SJCC-01",
       rawPassword: "ValidTeamPassword!2026",
@@ -276,18 +276,18 @@ test("Stage 3B.2 (7) [Mocked Unit Test]: First 4 devices succeed and 5th device 
   }
   assert.equal(calls.signOutLocal, 0);
 
-  // Device 5 fails registration and clears its local session cookies via signOutLocal()
-  const fifthDevice = await authenticateTeamWithDeps({
+  // Device 7 fails registration and clears its local session cookies via signOutLocal()
+  const seventhDevice = await authenticateTeamWithDeps({
     rawTeamCode: "SJCC-01",
     rawPassword: "ValidTeamPassword!2026",
     deps,
   });
-  assert.deepEqual(fifthDevice, {
+  assert.deepEqual(seventhDevice, {
     ok: false,
     error: TEAM_SESSION_LIMIT_ERROR,
   });
   assert.equal(calls.signOutLocal, 1);
-  assert.equal(activeDevices, 4);
+  assert.equal(activeDevices, 6);
 });
 
 test("Stage 3B.2 (8) [Mocked Unit Test]: Failed session registration on non-limit RPC failure still executes local sign-out cleanup", async () => {
@@ -459,7 +459,7 @@ test("Stage 3B.2 (14) [Mocked Unit Test]: Team code normalization, LIKE escaping
     `team-${TEAM_ACCOUNT_UUID}@${TEAM_SYNTHETIC_EMAIL_DOMAIN}`,
   );
   assert.equal(
-    mapRegisterTeamSessionError("Maximum of 4 concurrent team sessions reached."),
+    mapRegisterTeamSessionError("Maximum of 6 concurrent team sessions reached."),
     TEAM_SESSION_LIMIT_ERROR,
   );
   assert.equal(
@@ -485,7 +485,7 @@ test("Stage 3B.2 (15) [Mocked Unit Test]: Supabase returning a signOut({ scope: 
       calls.registerTeamSession += 1;
       return {
         contingentId: null,
-        error: "Maximum of 4 concurrent team sessions reached.",
+        error: "Maximum of 6 concurrent team sessions reached.",
       };
     },
     async signOutLocal() {

@@ -1,15 +1,16 @@
 import { validateUuid } from "@/lib/competition/validation";
 import {
-  ALLOWED_COMPETITION_DOCUMENT_MIME,
-  buildCompetitionDocumentStoragePath,
   COMPETITION_DOCUMENTS_BUCKET,
-  isSafeCompetitionDocumentStoragePath,
   MAX_COMPETITION_DOCUMENT_BYTES,
+  buildCompetitionDocumentStoragePath,
+  getCompetitionDocumentSpecByMime,
+  isSafeCompetitionDocumentStoragePath,
+  isSupportedCompetitionDocumentMime,
+  validateCompetitionDocumentContent,
   validateDocumentTitle,
-  validatePdfBufferHeader,
-  validatePdfUploadInput,
-  validatePdfUploadMetadataInput,
-  validateSafePdfFilename,
+  validateDocumentUploadInput,
+  validateDocumentUploadMetadataInput,
+  validateSafeDocumentFilename,
 } from "@/lib/documents/validation";
 import type { OrganiserRole } from "@/types/auth";
 import type {
@@ -144,6 +145,18 @@ export interface DirectUploadRoundDocumentOpsDeps extends RoundDocumentOpsDeps {
   ) => Promise<{ exists: boolean; error: string | null }>;
 }
 
+function getFormatNOUN(mimeType: string | null | undefined): string {
+  const spec = getCompetitionDocumentSpecByMime(mimeType);
+  if (!spec) return "document";
+  return spec.isPdf ? "PDF" : `Excel workbook (.${spec.extension})`;
+}
+
+function getShortFormatNoun(mimeType: string | null | undefined): string {
+  const spec = getCompetitionDocumentSpecByMime(mimeType);
+  if (!spec) return "document";
+  return spec.isPdf ? "PDF" : "Excel workbook";
+}
+
 function assertSuperAdminActor(
   actor: DocumentActorContext,
 ): { ok: true; userId: string } | { ok: false; message: string } {
@@ -151,7 +164,7 @@ function assertSuperAdminActor(
   if (!actorIdCheck.ok || !actor.isActive || actor.role !== "super_admin") {
     return {
       ok: false,
-      message: "Only an active Super Admin may manage round PDF documents.",
+      message: "Only an active Super Admin may manage round documents.",
     };
   }
   return { ok: true, userId: actorIdCheck.value.toLowerCase() };
@@ -273,7 +286,7 @@ export async function uploadRoundDocumentWithDeps(
   const eventId = eventCheck.value.toLowerCase();
   const roundId = roundCheck.value.toLowerCase();
 
-  const fileCheck = validatePdfUploadInput({
+  const fileCheck = validateDocumentUploadInput({
     title: input.title,
     fileName: input.fileName,
     mimeType: input.mimeType,
@@ -284,11 +297,13 @@ export async function uploadRoundDocumentWithDeps(
     return { ok: false, message: fileCheck.error };
   }
 
+  const formatNoun = getShortFormatNoun(fileCheck.value.mimeType);
+
   const roundRes = await deps.findRoundForEvent(eventId, roundId);
   if (roundRes.error) {
     return {
       ok: false,
-      message: "Unable to verify target round before uploading PDF.",
+      message: "Unable to verify target round before uploading document.",
     };
   }
   if (!roundRes.round) {
@@ -309,6 +324,7 @@ export async function uploadRoundDocumentWithDeps(
     eventId,
     roundId,
     objectUuid,
+    fileCheck.value.extension,
   );
   if (!pathCheck.ok) {
     return { ok: false, message: pathCheck.error };
@@ -322,8 +338,7 @@ export async function uploadRoundDocumentWithDeps(
   if (!uploadRes.ok) {
     return {
       ok: false,
-      message:
-        "Unable to upload the PDF file to private storage. Please try again.",
+      message: `Unable to upload the ${formatNoun} file to private storage. Please try again.`,
     };
   }
 
@@ -335,7 +350,7 @@ export async function uploadRoundDocumentWithDeps(
     originalFilename: fileCheck.value.originalFilename,
     storageBucket: COMPETITION_DOCUMENTS_BUCKET,
     storageObjectPath,
-    mimeType: ALLOWED_COMPETITION_DOCUMENT_MIME,
+    mimeType: fileCheck.value.mimeType,
     fileSizeBytes: fileCheck.value.fileSizeBytes,
     actorUserId: actorCheck.userId,
   });
@@ -365,18 +380,18 @@ export async function uploadRoundDocumentWithDeps(
       eventId,
       roundId,
       roundNumber: roundRes.round.round_number,
+      documentKind: fileCheck.value.kind,
     },
   });
 
   return {
     ok: true,
     documentId: insertRes.document.id,
-    message: `Uploaded PDF "${insertRes.document.title}".`,
+    message: `Uploaded ${formatNoun} "${insertRes.document.title}".`,
     ...(auditRes.ok
       ? {}
       : {
-          warning:
-            "The PDF was uploaded and saved, but recording the audit log failed. Do not re-upload.",
+          warning: `The ${formatNoun} was uploaded and saved, but recording the audit log failed. Do not re-upload.`,
         }),
   };
 }
@@ -438,7 +453,7 @@ export async function updateRoundDocumentTitleWithDeps(
   if (updateRes.error || !updateRes.document) {
     return {
       ok: false,
-      message: "Unable to update the PDF title right now.",
+      message: "Unable to update the document title right now.",
     };
   }
 
@@ -495,7 +510,7 @@ export async function replaceRoundDocumentWithDeps(
   const roundId = roundCheck.value.toLowerCase();
   const documentId = docCheck.value.toLowerCase();
 
-  const fileCheck = validatePdfUploadInput({
+  const fileCheck = validateDocumentUploadInput({
     title: input.title,
     fileName: input.fileName,
     mimeType: input.mimeType,
@@ -533,19 +548,22 @@ export async function replaceRoundDocumentWithDeps(
     };
   }
   const oldStoragePath = existingDoc.storage_object_path!;
+  const prevNoun = getShortFormatNoun(existingDoc.mime_type);
+  const newNoun = getShortFormatNoun(fileCheck.value.mimeType);
 
   const newObjectUuid = deps.generateUuid().trim().toLowerCase();
   const newPathCheck = buildCompetitionDocumentStoragePath(
     eventId,
     roundId,
     newObjectUuid,
+    fileCheck.value.extension,
   );
   if (!newPathCheck.ok) {
     return { ok: false, message: newPathCheck.error };
   }
   const newStoragePath = newPathCheck.value;
 
-  // Step 1: Upload the new PDF file first. Old metadata and old object remain untouched if this fails.
+  // Step 1: Upload the new file first. Old metadata and old object remain untouched if this fails.
   const uploadRes = await deps.uploadStorageObject({
     objectPath: newStoragePath,
     fileBytes: input.fileBytes,
@@ -553,8 +571,7 @@ export async function replaceRoundDocumentWithDeps(
   if (!uploadRes.ok) {
     return {
       ok: false,
-      message:
-        "Unable to upload the replacement PDF to private storage. The existing PDF remains unchanged.",
+      message: `Unable to upload the replacement ${newNoun} to private storage. The existing ${prevNoun} remains unchanged.`,
     };
   }
 
@@ -567,7 +584,7 @@ export async function replaceRoundDocumentWithDeps(
     title: fileCheck.value.title,
     originalFilename: fileCheck.value.originalFilename,
     newStorageObjectPath: newStoragePath,
-    mimeType: ALLOWED_COMPETITION_DOCUMENT_MIME,
+    mimeType: fileCheck.value.mimeType,
     fileSizeBytes: fileCheck.value.fileSizeBytes,
     actorUserId: actorCheck.userId,
   });
@@ -583,8 +600,8 @@ export async function replaceRoundDocumentWithDeps(
       ok: false,
       documentId,
       message: cleanupRes.ok
-        ? "Unable to update document metadata for the replacement PDF. The previous PDF remains active and unchanged."
-        : `Unable to update document metadata for the replacement PDF. The previous PDF remains active and unchanged, but cleanup of the newly uploaded storage object failed and an orphaned file may remain at "${newStoragePath}" (document ${documentId}).`,
+        ? `Unable to update document metadata for the replacement ${newNoun}. The previous ${prevNoun} remains active and unchanged.`
+        : `Unable to update document metadata for the replacement ${newNoun}. The previous ${prevNoun} remains active and unchanged, but cleanup of the newly uploaded storage object failed and an orphaned file may remain at "${newStoragePath}" (document ${documentId}).`,
     };
   }
 
@@ -607,6 +624,7 @@ export async function replaceRoundDocumentWithDeps(
       eventId,
       roundId,
       previousObjectRemoved: removeOldRes.ok,
+      documentKind: fileCheck.value.kind,
     },
   });
 
@@ -624,7 +642,7 @@ export async function replaceRoundDocumentWithDeps(
   return {
     ok: true,
     documentId,
-    message: `Replaced PDF "${replaceDbRes.document.title}".`,
+    message: `Replaced ${newNoun} "${replaceDbRes.document.title}".`,
     ...(warning ? { warning } : {}),
   };
 }
@@ -682,6 +700,7 @@ export async function removeRoundDocumentWithDeps(
     };
   }
 
+  const formatNoun = getShortFormatNoun(existingDoc.mime_type);
   const oldStoragePath = existingDoc.storage_object_path!;
   const archivedAtIso = deps.nowIso();
 
@@ -700,8 +719,7 @@ export async function removeRoundDocumentWithDeps(
   if (archiveRes.error || !archiveRes.document) {
     return {
       ok: false,
-      message:
-        "Unable to archive document metadata. The PDF file was not removed.",
+      message: `Unable to archive document metadata. The ${formatNoun} file was not removed.`,
     };
   }
 
@@ -742,39 +760,77 @@ export async function removeRoundDocumentWithDeps(
     ok: true,
     documentId,
     message: removeRes.ok
-      ? `Removed PDF "${existingDoc.title}".`
-      : `Archived PDF "${existingDoc.title}" (ID: ${documentId}); storage cleanup unconfirmed.`,
+      ? `Removed ${formatNoun} "${existingDoc.title}".`
+      : `Archived ${formatNoun} "${existingDoc.title}" (ID: ${documentId}); storage cleanup unconfirmed.`,
     ...(warning ? { warning } : {}),
   };
 }
 
-async function verifyUploadedPdfObject(
+function isTimeoutDetail(message: string | null | undefined): boolean {
+  return typeof message === "string" && /timed?\s*out/i.test(message);
+}
+
+async function verifyUploadedDocumentObject(
   deps: DirectUploadRoundDocumentOpsDeps,
   storageObjectPath: string,
+  expectedMimeType: string,
   cleanupContext: string,
-): Promise<{ ok: true; sizeBytes: number } | { ok: false; message: string }> {
+): Promise<
+  | { ok: true; sizeBytes: number; mimeType: string }
+  | { ok: false; message: string }
+> {
+  const expectedFormatNoun = getFormatNOUN(expectedMimeType);
   let inspection: UploadedStorageObjectInspection;
   try {
     inspection = await deps.inspectUploadedObject({
       objectPath: storageObjectPath,
     });
   } catch (err) {
-    reportSecondaryError(
+    const detail =
+      err instanceof Error ? err.message : "Unknown object inspection exception";
+    reportSecondaryError(deps, `${cleanupContext}-inspect`, detail);
+    const cleanupRes = await safeRemoveStorageObject(
       deps,
-      `${cleanupContext}-inspect`,
-      err instanceof Error ? err.message : "Unknown object inspection exception",
+      storageObjectPath,
+      `${cleanupContext}-exception-cleanup`,
     );
+    const timedOut =
+      (err instanceof Error && err.name === "StorageRequestTimeoutError") ||
+      isTimeoutDetail(detail);
+    const baseMessage = timedOut
+      ? `Document verification timed out while inspecting the uploaded ${expectedFormatNoun} in private storage. The document was not saved; please try uploading again.`
+      : `Unable to verify the uploaded ${expectedFormatNoun} in private storage. Please try uploading again.`;
     return {
       ok: false,
-      message: "Unable to verify the uploaded PDF in private storage.",
+      message: cleanupRes.ok
+        ? baseMessage
+        : `${baseMessage} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
+    };
+  }
+
+  if (inspection.timedOut || inspection.error) {
+    const cleanupRes = await safeRemoveStorageObject(
+      deps,
+      storageObjectPath,
+      `${cleanupContext}-error-cleanup`,
+    );
+    const timedOut =
+      Boolean(inspection.timedOut) || isTimeoutDetail(inspection.error);
+    const baseMessage = timedOut
+      ? `Document verification timed out while inspecting the uploaded ${expectedFormatNoun} in private storage. The document was not saved; please try uploading again.`
+      : `Unable to verify the uploaded ${expectedFormatNoun} in private storage${inspection.error ? ` (${inspection.error})` : ""}. Please try uploading again.`;
+    return {
+      ok: false,
+      message: cleanupRes.ok
+        ? baseMessage
+        : `${baseMessage} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
   if (!inspection.exists) {
     return {
       ok: false,
-      message:
-        "Uploaded PDF object was not found in private storage. Please upload the file again.",
+      message: `Uploaded ${expectedFormatNoun} object was not found in private storage. Please upload the file again.`,
     };
   }
 
@@ -791,8 +847,8 @@ async function verifyUploadedPdfObject(
     return {
       ok: false,
       message: cleanupRes.ok
-        ? "Uploaded PDF file is empty or has an invalid size."
-        : `Uploaded PDF file is empty or has an invalid size, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
+        ? `Uploaded ${expectedFormatNoun} file is empty or has an invalid size.`
+        : `Uploaded ${expectedFormatNoun} file is empty or has an invalid size, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
@@ -805,13 +861,18 @@ async function verifyUploadedPdfObject(
     return {
       ok: false,
       message: cleanupRes.ok
-        ? "Uploaded PDF exceeds the maximum allowed size of 25 MB."
-        : `Uploaded PDF exceeds the maximum allowed size of 25 MB, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
+        ? `Uploaded ${expectedFormatNoun} exceeds the maximum allowed size of 25 MB.`
+        : `Uploaded ${expectedFormatNoun} exceeds the maximum allowed size of 25 MB, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
-  const normalizedContentType = (inspection.contentType ?? "").trim().toLowerCase();
-  if (normalizedContentType !== ALLOWED_COMPETITION_DOCUMENT_MIME) {
+  const normalizedContentType = (inspection.contentType ?? "")
+    .trim()
+    .toLowerCase();
+  if (
+    !isSupportedCompetitionDocumentMime(normalizedContentType) ||
+    normalizedContentType !== expectedMimeType
+  ) {
     const cleanupRes = await safeRemoveStorageObject(
       deps,
       storageObjectPath,
@@ -820,8 +881,8 @@ async function verifyUploadedPdfObject(
     return {
       ok: false,
       message: cleanupRes.ok
-        ? "Uploaded object does not have a valid PDF content type (application/pdf)."
-        : `Uploaded object does not have a valid PDF content type (application/pdf), and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
+        ? `Uploaded object does not have the expected content type (${expectedMimeType}).`
+        : `Uploaded object does not have the expected content type (${expectedMimeType}), and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
@@ -834,13 +895,17 @@ async function verifyUploadedPdfObject(
     return {
       ok: false,
       message: cleanupRes.ok
-        ? "Unable to verify uploaded PDF signature. Please upload the file again."
-        : `Unable to verify uploaded PDF signature, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
+        ? `Unable to verify uploaded ${expectedFormatNoun} signature. Please upload the file again.`
+        : `Unable to verify uploaded ${expectedFormatNoun} signature, and cleanup failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
-  const headerCheck = validatePdfBufferHeader(inspection.headerBytes);
-  if (!headerCheck.ok) {
+  const contentCheck = validateCompetitionDocumentContent({
+    mimeType: expectedMimeType,
+    headerBytes: inspection.headerBytes,
+    ooxmlEntries: inspection.ooxmlEntries,
+  });
+  if (!contentCheck.ok) {
     const cleanupRes = await safeRemoveStorageObject(
       deps,
       storageObjectPath,
@@ -849,12 +914,16 @@ async function verifyUploadedPdfObject(
     return {
       ok: false,
       message: cleanupRes.ok
-        ? headerCheck.error
-        : `${headerCheck.error} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
+        ? contentCheck.error
+        : `${contentCheck.error} Storage cleanup also failed; an orphaned file may remain at "${storageObjectPath}".`,
     };
   }
 
-  return { ok: true, sizeBytes: inspection.sizeBytes };
+  return {
+    ok: true,
+    sizeBytes: inspection.sizeBytes,
+    mimeType: normalizedContentType,
+  };
 }
 
 export async function createRoundDocumentUploadIntentWithDeps(
@@ -881,7 +950,7 @@ export async function createRoundDocumentUploadIntentWithDeps(
   const eventId = eventCheck.value.toLowerCase();
   const roundId = roundCheck.value.toLowerCase();
 
-  const metadataCheck = validatePdfUploadMetadataInput({
+  const metadataCheck = validateDocumentUploadMetadataInput({
     title: input.title,
     fileName: input.fileName,
     mimeType: input.mimeType,
@@ -910,6 +979,7 @@ export async function createRoundDocumentUploadIntentWithDeps(
     eventId,
     roundId,
     objectUuid,
+    metadataCheck.value.extension,
   );
   if (!pathCheck.ok) {
     return { ok: false, message: pathCheck.error };
@@ -931,7 +1001,12 @@ export async function createRoundDocumentUploadIntentWithDeps(
   }
 
   if (
-    !isSafeCompetitionDocumentStoragePath(signedRes.path, eventId, roundId) ||
+    !isSafeCompetitionDocumentStoragePath(
+      signedRes.path,
+      eventId,
+      roundId,
+      metadataCheck.value.mimeType,
+    ) ||
     signedRes.path !== storageObjectPath
   ) {
     return {
@@ -977,7 +1052,7 @@ export async function createRoundDocumentReplaceIntentWithDeps(
   const roundId = roundCheck.value.toLowerCase();
   const documentId = docCheck.value.toLowerCase();
 
-  const metadataCheck = validatePdfUploadMetadataInput({
+  const metadataCheck = validateDocumentUploadMetadataInput({
     title: input.title,
     fileName: input.fileName,
     mimeType: input.mimeType,
@@ -1014,11 +1089,15 @@ export async function createRoundDocumentReplaceIntentWithDeps(
     };
   }
 
+  const existingNoun = getShortFormatNoun(existingDoc.mime_type);
+  const newNoun = getShortFormatNoun(metadataCheck.value.mimeType);
+
   const newObjectUuid = deps.generateUuid().trim().toLowerCase();
   const pathCheck = buildCompetitionDocumentStoragePath(
     eventId,
     roundId,
     newObjectUuid,
+    metadataCheck.value.extension,
   );
   if (!pathCheck.ok) {
     return { ok: false, message: pathCheck.error };
@@ -1040,13 +1119,17 @@ export async function createRoundDocumentReplaceIntentWithDeps(
     }
     return {
       ok: false,
-      message:
-        "Unable to issue a signed upload token for the replacement PDF. The existing PDF remains unchanged.",
+      message: `Unable to issue a signed upload token for the replacement ${newNoun}. The existing ${existingNoun} remains unchanged.`,
     };
   }
 
   if (
-    !isSafeCompetitionDocumentStoragePath(signedRes.path, eventId, roundId) ||
+    !isSafeCompetitionDocumentStoragePath(
+      signedRes.path,
+      eventId,
+      roundId,
+      metadataCheck.value.mimeType,
+    ) ||
     signedRes.path !== newStoragePath
   ) {
     return {
@@ -1086,15 +1169,22 @@ export async function finalizeRoundDocumentUploadWithDeps(
   const titleCheck = validateDocumentTitle(input.title);
   if (!titleCheck.ok) return { ok: false, message: titleCheck.error };
 
-  const filenameCheck = validateSafePdfFilename(input.originalFilename);
+  const filenameCheck = validateSafeDocumentFilename(input.originalFilename);
   if (!filenameCheck.ok) return { ok: false, message: filenameCheck.error };
 
+  const expectedSpec = filenameCheck.value.spec;
+  const formatNoun = getShortFormatNoun(expectedSpec.mimeType);
   const eventId = eventCheck.value.toLowerCase();
   const roundId = roundCheck.value.toLowerCase();
   const storageObjectPath = input.storageObjectPath;
 
   if (
-    !isSafeCompetitionDocumentStoragePath(storageObjectPath, eventId, roundId)
+    !isSafeCompetitionDocumentStoragePath(
+      storageObjectPath,
+      eventId,
+      roundId,
+      expectedSpec.mimeType,
+    )
   ) {
     return {
       ok: false,
@@ -1126,13 +1216,14 @@ export async function finalizeRoundDocumentUploadWithDeps(
   if (registeredCheck.exists) {
     return {
       ok: false,
-      message: "This uploaded PDF has already been registered to a document.",
+      message: `This uploaded ${formatNoun} has already been registered to a document.`,
     };
   }
 
-  const verifiedObject = await verifyUploadedPdfObject(
+  const verifiedObject = await verifyUploadedDocumentObject(
     deps,
     storageObjectPath,
+    expectedSpec.mimeType,
     "direct-upload-verify-cleanup",
   );
   if (!verifiedObject.ok) {
@@ -1160,10 +1251,10 @@ export async function finalizeRoundDocumentUploadWithDeps(
     eventId,
     roundId,
     title: titleCheck.value,
-    originalFilename: filenameCheck.value,
+    originalFilename: filenameCheck.value.filename,
     storageBucket: COMPETITION_DOCUMENTS_BUCKET,
     storageObjectPath,
-    mimeType: ALLOWED_COMPETITION_DOCUMENT_MIME,
+    mimeType: verifiedObject.mimeType,
     fileSizeBytes: verifiedObject.sizeBytes,
     actorUserId: actorCheck.userId,
   });
@@ -1172,7 +1263,7 @@ export async function finalizeRoundDocumentUploadWithDeps(
     if (insertRes.isConflict) {
       return {
         ok: false,
-        message: "This uploaded PDF has already been registered to a document.",
+        message: `This uploaded ${formatNoun} has already been registered to a document.`,
       };
     }
 
@@ -1201,18 +1292,18 @@ export async function finalizeRoundDocumentUploadWithDeps(
       roundId,
       roundNumber: roundRes.round.round_number,
       uploadMode: "direct_signed_url",
+      documentKind: expectedSpec.kind,
     },
   });
 
   return {
     ok: true,
     documentId: insertRes.document.id,
-    message: `Uploaded PDF "${insertRes.document.title}".`,
+    message: `Uploaded ${formatNoun} "${insertRes.document.title}".`,
     ...(auditRes.ok
       ? {}
       : {
-          warning:
-            "The PDF was uploaded and saved, but recording the audit log failed. Do not re-upload.",
+          warning: `The ${formatNoun} was uploaded and saved, but recording the audit log failed. Do not re-upload.`,
         }),
   };
 }
@@ -1244,16 +1335,23 @@ export async function finalizeRoundDocumentReplacementWithDeps(
   const titleCheck = validateDocumentTitle(input.title);
   if (!titleCheck.ok) return { ok: false, message: titleCheck.error };
 
-  const filenameCheck = validateSafePdfFilename(input.originalFilename);
+  const filenameCheck = validateSafeDocumentFilename(input.originalFilename);
   if (!filenameCheck.ok) return { ok: false, message: filenameCheck.error };
 
+  const expectedSpec = filenameCheck.value.spec;
+  const newNoun = getShortFormatNoun(expectedSpec.mimeType);
   const eventId = eventCheck.value.toLowerCase();
   const roundId = roundCheck.value.toLowerCase();
   const documentId = docCheck.value.toLowerCase();
   const newStoragePath = input.newStorageObjectPath;
 
   if (
-    !isSafeCompetitionDocumentStoragePath(newStoragePath, eventId, roundId)
+    !isSafeCompetitionDocumentStoragePath(
+      newStoragePath,
+      eventId,
+      roundId,
+      expectedSpec.mimeType,
+    )
   ) {
     return {
       ok: false,
@@ -1289,12 +1387,13 @@ export async function finalizeRoundDocumentReplacementWithDeps(
     };
   }
   const oldStoragePath = existingDoc.storage_object_path!;
+  const existingNoun = getShortFormatNoun(existingDoc.mime_type);
 
   if (newStoragePath === oldStoragePath) {
     return {
       ok: false,
       documentId,
-      message: "Replacement PDF must use a new storage object path.",
+      message: "Replacement document must use a new storage object path.",
     };
   }
 
@@ -1310,20 +1409,21 @@ export async function finalizeRoundDocumentReplacementWithDeps(
     return {
       ok: false,
       documentId,
-      message: "This replacement PDF path is already attached to a document.",
+      message: "This replacement document path is already attached to a document.",
     };
   }
 
-  const verifiedObject = await verifyUploadedPdfObject(
+  const verifiedObject = await verifyUploadedDocumentObject(
     deps,
     newStoragePath,
+    expectedSpec.mimeType,
     "direct-replace-verify-cleanup",
   );
   if (!verifiedObject.ok) {
     return {
       ok: false,
       documentId,
-      message: `${verifiedObject.message} The previous PDF remains active and unchanged.`,
+      message: `${verifiedObject.message} The previous ${existingNoun} remains active and unchanged.`,
     };
   }
 
@@ -1334,9 +1434,9 @@ export async function finalizeRoundDocumentReplacementWithDeps(
     documentId,
     expectedOldStoragePath: oldStoragePath,
     title: titleCheck.value,
-    originalFilename: filenameCheck.value,
+    originalFilename: filenameCheck.value.filename,
     newStorageObjectPath: newStoragePath,
-    mimeType: ALLOWED_COMPETITION_DOCUMENT_MIME,
+    mimeType: verifiedObject.mimeType,
     fileSizeBytes: verifiedObject.sizeBytes,
     actorUserId: actorCheck.userId,
   });
@@ -1346,8 +1446,7 @@ export async function finalizeRoundDocumentReplacementWithDeps(
       return {
         ok: false,
         documentId,
-        message:
-          "This replacement PDF path is already in use. The previous PDF remains active and unchanged.",
+        message: `This replacement path is already in use. The previous ${existingNoun} remains active and unchanged.`,
       };
     }
 
@@ -1361,8 +1460,8 @@ export async function finalizeRoundDocumentReplacementWithDeps(
       ok: false,
       documentId,
       message: cleanupRes.ok
-        ? "Unable to update document metadata for the replacement PDF. The previous PDF remains active and unchanged."
-        : `Unable to update document metadata for the replacement PDF. The previous PDF remains active and unchanged, but cleanup of the newly uploaded storage object failed and an orphaned file may remain at "${newStoragePath}" (document ${documentId}).`,
+        ? `Unable to update document metadata for the replacement ${newNoun}. The previous ${existingNoun} remains active and unchanged.`
+        : `Unable to update document metadata for the replacement ${newNoun}. The previous ${existingNoun} remains active and unchanged, but cleanup of the newly uploaded storage object failed and an orphaned file may remain at "${newStoragePath}" (document ${documentId}).`,
     };
   }
 
@@ -1386,6 +1485,7 @@ export async function finalizeRoundDocumentReplacementWithDeps(
       roundId,
       previousObjectRemoved: removeOldRes.ok,
       uploadMode: "direct_signed_url",
+      documentKind: expectedSpec.kind,
     },
   });
 
@@ -1403,7 +1503,7 @@ export async function finalizeRoundDocumentReplacementWithDeps(
   return {
     ok: true,
     documentId,
-    message: `Replaced PDF "${replaceDbRes.document.title}".`,
+    message: `Replaced ${newNoun} "${replaceDbRes.document.title}".`,
     ...(warning ? { warning } : {}),
   };
 }

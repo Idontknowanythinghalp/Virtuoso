@@ -228,9 +228,9 @@ export async function revokeTeamAllDevicesAction(params: {
       ok: true,
       message:
         result.operation === "revoked_all"
-          ? `Logged out ${result.revokedCount} active ${
+          ? `Kicked out team ${result.contingentCode}: revoked ${result.revokedCount} active ${
               result.revokedCount === 1 ? "session" : "sessions"
-            } for ${result.contingentCode}. Team credentials remain unchanged.`
+            }. The team must sign in again; account and credentials remain active.`
           : `No active sessions were found for ${result.contingentCode}.`,
       overview: overviewRes.ok ? overviewRes.data : undefined,
       details: detailsRes.ok ? detailsRes.data : undefined,

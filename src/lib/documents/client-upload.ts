@@ -1,6 +1,6 @@
 import {
-  ALLOWED_COMPETITION_DOCUMENT_MIME,
   COMPETITION_DOCUMENTS_BUCKET,
+  getCompetitionDocumentSpecByFilename,
 } from "@/lib/documents/validation";
 import type {
   DirectUploadStage,
@@ -11,7 +11,7 @@ import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
 export type { DirectUploadStage };
 
-export interface DirectPdfUploadDeps {
+export interface DirectDocumentUploadDeps {
   requestIntent: (params: {
     title: string;
     fileName: string;
@@ -36,6 +36,8 @@ export interface DirectPdfUploadDeps {
   onStageChange?: (stage: DirectUploadStage) => void;
 }
 
+export type DirectPdfUploadDeps = DirectDocumentUploadDeps;
+
 function classifyDirectUploadErrorMessage(rawMessage?: string): string {
   const normalized = (rawMessage ?? "").toLowerCase();
   if (
@@ -56,24 +58,40 @@ function classifyDirectUploadErrorMessage(rawMessage?: string): string {
     normalized.includes("payload too large") ||
     normalized.includes("413")
   ) {
-    return "PDF file exceeds the maximum allowed size of 25 MB.";
+    return "File exceeds the maximum allowed size of 25 MB.";
+  }
+  if (normalized.includes("mime")) {
+    return "The file type is not permitted by private document storage. Upload a valid PDF, .xlsx, or .xls file.";
   }
   return "Direct upload to private storage failed. Please check your connection and try again.";
 }
 
-export async function runDirectPdfUploadFlowWithDeps(
+export function resolveUploadMimeType(file: File): string {
+  const trimmed = (file.type ?? "").trim().toLowerCase();
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+
+  // Fallback to extension-derived MIME only when the browser leaves file.type empty;
+  // non-empty unsupported or mismatched MIME types are preserved so server validation rejects them.
+  return getCompetitionDocumentSpecByFilename(file.name)?.mimeType ?? "";
+}
+
+export async function runDirectDocumentUploadFlowWithDeps(
   input: {
     title: string;
     file: File;
   },
-  deps: DirectPdfUploadDeps,
+  deps: DirectDocumentUploadDeps,
 ): Promise<DocumentOperationResult> {
+  let currentStage: DirectUploadStage = "requesting_permission";
   try {
-    deps.onStageChange?.("requesting_permission");
+    deps.onStageChange?.(currentStage);
+    const resolvedMimeType = resolveUploadMimeType(input.file);
     const intent = await deps.requestIntent({
       title: input.title,
       fileName: input.file.name,
-      mimeType: input.file.type,
+      mimeType: resolvedMimeType,
       fileSizeBytes: input.file.size,
     });
 
@@ -85,7 +103,8 @@ export async function runDirectPdfUploadFlowWithDeps(
       };
     }
 
-    deps.onStageChange?.("uploading_storage");
+    currentStage = "uploading_storage";
+    deps.onStageChange?.(currentStage);
     let uploadResult: { error: { message?: string } | null };
     try {
       uploadResult = await deps.uploadToSignedUrl(
@@ -93,7 +112,7 @@ export async function runDirectPdfUploadFlowWithDeps(
         intent.token,
         input.file,
         {
-          contentType: ALLOWED_COMPETITION_DOCUMENT_MIME,
+          contentType: resolvedMimeType,
           cacheControl: "no-store",
           upsert: false,
         },
@@ -113,7 +132,8 @@ export async function runDirectPdfUploadFlowWithDeps(
       };
     }
 
-    deps.onStageChange?.("finalising");
+    currentStage = "finalising";
+    deps.onStageChange?.(currentStage);
     const finalResult = await deps.finalizeUpload({
       title: input.title,
       originalFilename: input.file.name,
@@ -121,24 +141,76 @@ export async function runDirectPdfUploadFlowWithDeps(
     });
 
     return finalResult;
-  } catch {
+  } catch (err) {
+    if (currentStage === "finalising") {
+      const detail = err instanceof Error ? err.message : "";
+      const isTimeout = /timed?\s*out|504|timeout/i.test(detail);
+      return {
+        ok: false,
+        message: isTimeout
+          ? "The file was uploaded to temporary storage, but server verification and saving timed out. The document was not saved; please try again."
+          : "The file was uploaded to temporary storage, but server verification and saving failed unexpectedly. The document was not saved; please try again.",
+      };
+    }
+
     return {
       ok: false,
-      message: "Unexpected error during direct PDF upload. Please try again.",
+      message: "Unexpected error during direct document upload. Please try again.",
     };
   }
 }
 
-export async function uploadPdfDirectToStorage(input: {
+export async function executeRoundDocumentUploadUiFlow(params: {
+  runUpload: () => Promise<DocumentOperationResult>;
+  isMounted: () => boolean;
+  setStage: (stage: DirectUploadStage | null) => void;
+  setFeedback: (result: DocumentOperationResult) => void;
+  onSuccess?: () => void;
+  unexpectedErrorMessage: string;
+  timeoutErrorMessage: string;
+}): Promise<DocumentOperationResult> {
+  try {
+    const result = await params.runUpload();
+    if (!params.isMounted()) {
+      return result;
+    }
+    params.setFeedback(result);
+    if (result.ok) {
+      params.onSuccess?.();
+    }
+    return result;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "";
+    const isTimeout = /timed?\s*out|504|timeout|abort/i.test(detail);
+    const fallbackResult: DocumentOperationResult = {
+      ok: false,
+      message: isTimeout
+        ? params.timeoutErrorMessage
+        : params.unexpectedErrorMessage,
+    };
+    if (params.isMounted()) {
+      params.setFeedback(fallbackResult);
+    }
+    return fallbackResult;
+  } finally {
+    if (params.isMounted()) {
+      params.setStage(null);
+    }
+  }
+}
+
+export const runDirectPdfUploadFlowWithDeps = runDirectDocumentUploadFlowWithDeps;
+
+export async function uploadDocumentDirectToStorage(input: {
   title: string;
   file: File;
-  requestIntent: DirectPdfUploadDeps["requestIntent"];
-  finalizeUpload: DirectPdfUploadDeps["finalizeUpload"];
+  requestIntent: DirectDocumentUploadDeps["requestIntent"];
+  finalizeUpload: DirectDocumentUploadDeps["finalizeUpload"];
   onStageChange?: (stage: DirectUploadStage) => void;
 }): Promise<DocumentOperationResult> {
   const supabase = createSupabaseBrowserClient();
 
-  return runDirectPdfUploadFlowWithDeps(
+  return runDirectDocumentUploadFlowWithDeps(
     {
       title: input.title,
       file: input.file,
@@ -156,3 +228,5 @@ export async function uploadPdfDirectToStorage(input: {
     },
   );
 }
+
+export const uploadPdfDirectToStorage = uploadDocumentDirectToStorage;

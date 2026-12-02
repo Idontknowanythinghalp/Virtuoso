@@ -152,7 +152,7 @@ export default async function TeamLoginPage({
 
             <p className="border-t border-[#542525] pt-4 text-xs leading-relaxed text-[#B9AAA5]">
               Team accounts are provisioned by Virtuoso organisers. Each team
-              may maintain up to 4 concurrent active device sessions.
+              may maintain up to 6 concurrent active device sessions.
             </p>
           </div>
         </section>

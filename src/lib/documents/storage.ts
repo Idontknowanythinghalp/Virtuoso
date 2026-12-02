@@ -2,11 +2,23 @@ import "server-only";
 
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import {
-  ALLOWED_COMPETITION_DOCUMENT_MIME,
+  HEADER_READ_LIMIT_BYTES,
+  STORAGE_CLEANUP_TIMEOUT_MS,
+  STORAGE_INSPECTION_DOWNLOAD_TIMEOUT_MS,
+  STORAGE_INSPECTION_METADATA_TIMEOUT_MS,
+  createTimedStorageFetch,
+  fetchWithTimeout,
+  inspectUploadedCompetitionDocumentObjectWithDeps,
+  readLeadingBytesBounded,
+} from "@/lib/documents/storage-inspection";
+import {
   COMPETITION_DOCUMENTS_BUCKET,
-  MAX_COMPETITION_DOCUMENT_BYTES,
+  sanitizeDownloadFilename,
 } from "@/lib/documents/validation";
-import type { UploadedStorageObjectInspection } from "@/types/competition";
+import type {
+  CompetitionDocumentKind,
+  UploadedStorageObjectInspection,
+} from "@/types/competition";
 
 export type { UploadedStorageObjectInspection };
 
@@ -28,41 +40,6 @@ export interface SignedUploadCreationResult {
   error?: string;
 }
 
-const PDF_HEADER_READ_LIMIT_BYTES = 16;
-
-async function readLeadingBytesBounded(
-  response: Response,
-  maxBytes: number,
-): Promise<Uint8Array | null> {
-  if (!response.body) {
-    const buffer = await response.arrayBuffer();
-    return new Uint8Array(buffer.slice(0, maxBytes));
-  }
-
-  const reader = response.body.getReader();
-  const collected: number[] = [];
-  try {
-    while (collected.length < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      for (let i = 0; i < value.byteLength && collected.length < maxBytes; i++) {
-        collected.push(value[i]);
-      }
-      if (collected.length >= maxBytes) {
-        await reader.cancel();
-        break;
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Ignore stream cancel errors after reading leading bytes.
-    }
-  }
-
-  return new Uint8Array(collected);
-}
 
 /**
  * Generates a single-path, non-overwriting signed upload token for direct browser upload.
@@ -72,7 +49,9 @@ export async function createCompetitionDocumentSignedUpload(params: {
   objectPath: string;
 }): Promise<SignedUploadCreationResult> {
   try {
-    const admin = createSupabaseAdminClient();
+    const admin = createSupabaseAdminClient({
+      fetch: createTimedStorageFetch(STORAGE_INSPECTION_METADATA_TIMEOUT_MS),
+    });
     const { data, error } = await admin.storage
       .from(COMPETITION_DOCUMENTS_BUCKET)
       .createSignedUploadUrl(params.objectPath, { upsert: false });
@@ -102,133 +81,93 @@ export async function createCompetitionDocumentSignedUpload(params: {
 }
 
 /**
- * Inspects an uploaded object in private Storage using the service-role client:
- * 1. Verifies existence and authoritative metadata (size, contentType) via info().
- * 2. Performs a bounded Range read (falling back to bounded download only within 25 MiB)
- *    to read the leading bytes for %PDF- signature verification.
+ * Inspects an uploaded object in private Storage using the service-role client
+ * with strict AbortController timeouts on metadata, signed-URL Range requests,
+ * response-body stream reading, and bounded download() fallback.
  */
 export async function inspectUploadedCompetitionDocumentObject(params: {
   objectPath: string;
 }): Promise<UploadedStorageObjectInspection> {
-  try {
-    const admin = createSupabaseAdminClient();
-    const bucket = admin.storage.from(COMPETITION_DOCUMENTS_BUCKET);
+  const inspectionController = new AbortController();
 
-    const { data: infoData, error: infoError } = await bucket.info(params.objectPath);
-    if (infoError || !infoData || infoData.isDeleteMarker) {
-      if (infoError) {
-        console.error("[documents-storage] info lookup failed:", infoError.message);
-      }
-      return {
-        exists: false,
-        sizeBytes: null,
-        contentType: null,
-        headerBytes: null,
-        error: infoError?.message ?? null,
-      };
-    }
+  const downloadBucket = createSupabaseAdminClient({
+    fetch: createTimedStorageFetch(STORAGE_INSPECTION_DOWNLOAD_TIMEOUT_MS, {
+      signal: inspectionController.signal,
+    }),
+  }).storage.from(COMPETITION_DOCUMENTS_BUCKET);
 
-    const rawSize =
-      typeof infoData.size === "number"
-        ? infoData.size
-        : typeof infoData.metadata?.size === "number"
-          ? infoData.metadata.size
-          : null;
-    const rawContentType =
-      (infoData.contentType ?? infoData.metadata?.mimetype ?? "")
-        .trim()
-        .toLowerCase() || null;
-
-    if (
-      rawSize === null ||
-      !Number.isInteger(rawSize) ||
-      rawSize <= 0 ||
-      rawSize > MAX_COMPETITION_DOCUMENT_BYTES ||
-      rawContentType !== ALLOWED_COMPETITION_DOCUMENT_MIME
-    ) {
-      return {
-        exists: true,
-        sizeBytes: rawSize,
-        contentType: rawContentType,
-        headerBytes: null,
-        error: null,
-      };
-    }
-
-    // Prefer a bounded Range read via a short-lived server-side signed URL.
-    let headerBytes: Uint8Array | null = null;
-    try {
-      const { data: signedData, error: signedErr } = await bucket.createSignedUrl(
-        params.objectPath,
-        60,
-      );
-      if (!signedErr && signedData?.signedUrl) {
-        const res = await fetch(signedData.signedUrl, {
-          headers: { Range: `bytes=0-${PDF_HEADER_READ_LIMIT_BYTES - 1}` },
+  return inspectUploadedCompetitionDocumentObjectWithDeps(
+    {
+      objectPath: params.objectPath,
+      abortController: inspectionController,
+    },
+    {
+      info: (objectPath, signal) =>
+        createSupabaseAdminClient({
+          fetch: createTimedStorageFetch(STORAGE_INSPECTION_METADATA_TIMEOUT_MS, {
+            signal,
+          }),
+        })
+          .storage.from(COMPETITION_DOCUMENTS_BUCKET)
+          .info(objectPath),
+      createSignedUrl: (objectPath, expiresInSeconds, signal) =>
+        createSupabaseAdminClient({
+          fetch: createTimedStorageFetch(STORAGE_INSPECTION_METADATA_TIMEOUT_MS, {
+            signal,
+          }),
+        })
+          .storage.from(COMPETITION_DOCUMENTS_BUCKET)
+          .createSignedUrl(objectPath, expiresInSeconds),
+      download: (objectPath, options, parameters) =>
+        downloadBucket.download(objectPath, options, parameters),
+      fetch,
+      async fetchHeaderRange({
+        signedUrl,
+        limitBytes,
+        fetchTimeoutMs,
+        readTimeoutMs,
+        fetchImpl,
+        signal,
+      }) {
+        const controller = new AbortController();
+        const res = await fetchWithTimeout(signedUrl, {
+          headers: { Range: `bytes=0-${limitBytes - 1}` },
           cache: "no-store",
+          timeoutMs: fetchTimeoutMs,
+          fetchImpl,
+          abortController: controller,
+          signal,
         });
-        if (res.status === 206 || res.status === 200) {
-          headerBytes = await readLeadingBytesBounded(
-            res,
-            PDF_HEADER_READ_LIMIT_BYTES,
-          );
+
+        if (res.status !== 206 && res.status !== 200) {
+          void res.body?.cancel().catch(() => {});
+          return null;
         }
-      }
-    } catch (rangeErr) {
-      console.error(
-        "[documents-storage] bounded range header read failed, falling back to bounded download:",
-        rangeErr instanceof Error ? rangeErr.message : rangeErr,
-      );
-    }
 
-    // Fallback to bounded download only after size <= 25 MiB is already confirmed via info().
-    if (!headerBytes) {
-      const { data: blob, error: downloadError } = await bucket.download(
-        params.objectPath,
-      );
-      if (downloadError || !blob) {
-        console.error(
-          "[documents-storage] header verification download failed:",
-          downloadError?.message ?? "No blob returned",
-        );
-        return {
-          exists: true,
-          sizeBytes: rawSize,
-          contentType: rawContentType,
-          headerBytes: null,
-          error: downloadError?.message ?? "Unable to read uploaded PDF header",
-        };
-      }
-      const sliceBuffer = await blob
-        .slice(0, PDF_HEADER_READ_LIMIT_BYTES)
-        .arrayBuffer();
-      headerBytes = new Uint8Array(sliceBuffer);
-    }
-
-    return {
-      exists: true,
-      sizeBytes: rawSize,
-      contentType: rawContentType,
-      headerBytes,
-      error: null,
-    };
-  } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Unknown storage inspection error";
-    console.error("[documents-storage] unexpected inspect error:", message);
-    return {
-      exists: false,
-      sizeBytes: null,
-      contentType: null,
-      headerBytes: null,
-      error: message,
-    };
-  }
+        return readLeadingBytesBounded(res, HEADER_READ_LIMIT_BYTES, {
+          timeoutMs: readTimeoutMs,
+          abortController: controller,
+          signal,
+        });
+      },
+      onError(context, detail) {
+        console.error(`[documents-storage] ${context}:`, detail);
+      },
+    },
+  );
 }
 
 export interface SignedViewCreationResult {
   ok: boolean;
   viewUrl?: string;
+  expiresInSeconds?: number;
+  error?: string;
+}
+
+export interface SignedDownloadCreationResult {
+  ok: boolean;
+  downloadUrl?: string;
+  downloadFilename?: string;
   expiresInSeconds?: number;
   error?: string;
 }
@@ -258,7 +197,9 @@ export async function createCompetitionDocumentSignedViewUrl(params: {
     const clampedTtl = clampCompetitionDocumentSignedViewTtl(
       params.expiresInSeconds,
     );
-    const admin = createSupabaseAdminClient();
+    const admin = createSupabaseAdminClient({
+      fetch: createTimedStorageFetch(STORAGE_INSPECTION_METADATA_TIMEOUT_MS),
+    });
     const { data, error } = await admin.storage
       .from(COMPETITION_DOCUMENTS_BUCKET)
       .createSignedUrl(params.objectPath, clampedTtl);
@@ -288,13 +229,70 @@ export async function createCompetitionDocumentSignedViewUrl(params: {
 }
 
 /**
+ * Generates a short-lived signed URL configured for attachment download
+ * (`Content-Disposition: attachment`) of an authorised Excel workbook.
+ */
+export async function createCompetitionDocumentSignedDownloadUrl(params: {
+  objectPath: string;
+  downloadFilename: string;
+  expectedExtension: Extract<CompetitionDocumentKind, "xlsx" | "xls">;
+  expiresInSeconds?: number;
+}): Promise<SignedDownloadCreationResult> {
+  try {
+    const clampedTtl = clampCompetitionDocumentSignedViewTtl(
+      params.expiresInSeconds,
+    );
+    const safeFilename = sanitizeDownloadFilename(
+      params.downloadFilename,
+      params.expectedExtension,
+    );
+    const admin = createSupabaseAdminClient({
+      fetch: createTimedStorageFetch(STORAGE_INSPECTION_METADATA_TIMEOUT_MS),
+    });
+    const { data, error } = await admin.storage
+      .from(COMPETITION_DOCUMENTS_BUCKET)
+      .createSignedUrl(params.objectPath, clampedTtl, {
+        download: safeFilename,
+      });
+
+    if (error || !data?.signedUrl) {
+      console.error(
+        "[documents-storage] createSignedUrl (download) failed:",
+        error?.message ?? "Missing signed download URL",
+      );
+      return {
+        ok: false,
+        error: error?.message ?? "Unable to generate temporary download link.",
+      };
+    }
+
+    return {
+      ok: true,
+      downloadUrl: data.signedUrl,
+      downloadFilename: safeFilename,
+      expiresInSeconds: clampedTtl,
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Unknown signed download URL error";
+    console.error(
+      "[documents-storage] unexpected createSignedUrl (download) error:",
+      message,
+    );
+    return { ok: false, error: message };
+  }
+}
+
+/**
  * Removes an object from the private competition-documents bucket.
  */
 export async function removeCompetitionDocumentObject(params: {
   objectPath: string;
 }): Promise<StorageOperationResult> {
   try {
-    const admin = createSupabaseAdminClient();
+    const admin = createSupabaseAdminClient({
+      fetch: createTimedStorageFetch(STORAGE_CLEANUP_TIMEOUT_MS),
+    });
     const { error } = await admin.storage
       .from(COMPETITION_DOCUMENTS_BUCKET)
       .remove([params.objectPath]);

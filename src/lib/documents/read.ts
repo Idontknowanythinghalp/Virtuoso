@@ -38,7 +38,7 @@ function toAdminRoundDocumentItem(
 }
 
 /**
- * Loads active PDFs attached to a round for an authenticated Super Admin view.
+ * Loads active round documents (PDF and Excel) attached to a round for an authenticated Super Admin view.
  * Strips internal storage_object_path and storage_bucket fields from the UI DTO.
  */
 export async function loadRoundDocumentsForSuperAdmin(
@@ -50,7 +50,7 @@ export async function loadRoundDocumentsForSuperAdmin(
       documents: [],
       migrationMissing: false,
       loadError:
-        "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Round PDF management requires server-side configuration.",
+        "SUPABASE_SERVICE_ROLE_KEY is missing on the server. Round document management requires server-side configuration.",
     };
   }
 
@@ -80,7 +80,7 @@ export async function loadRoundDocumentsForSuperAdmin(
       return {
         documents: [],
         migrationMissing: false,
-        loadError: "Unable to load round PDF documents from the database.",
+        loadError: "Unable to load round documents from the database.",
       };
     }
 
@@ -97,7 +97,7 @@ export async function loadRoundDocumentsForSuperAdmin(
     return {
       documents: [],
       migrationMissing: false,
-      loadError: "Unable to load round PDF documents from the database.",
+      loadError: "Unable to load round documents from the database.",
     };
   }
 }

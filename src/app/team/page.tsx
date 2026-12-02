@@ -120,7 +120,7 @@ export default async function TeamPortalPage() {
 
         <div className="border-t border-[#542525] bg-[#350A0A] px-6 py-3 text-xs leading-relaxed text-[#B9AAA5] sm:px-7">
           Signing out ends only this device&apos;s session. Other authorised
-          devices signed in for your contingent remain active up to the 4-device
+          devices signed in for your contingent remain active up to the 6-device
           limit.
         </div>
       </section>

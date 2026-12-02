@@ -22,6 +22,7 @@ import {
   isTerminalAccessRevocationReason,
   type DocumentAccessPollController,
 } from "@/lib/documents/viewer-access-polling";
+import { isDiscouragedPdfShortcut } from "@/lib/documents/pdf-preview";
 import type {
   ParticipantDocumentViewDenyReason,
   ParticipantDocumentViewerContext,
@@ -61,14 +62,18 @@ export function DedicatedPdfViewerClient({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [accessWarning, setAccessWarning] = useState<string | null>(null);
 
+  const viewerShellRef = useRef<HTMLDivElement | null>(null);
   const isTerminalRevokedRef = useRef(false);
   const pollControllerRef = useRef<DocumentAccessPollController | null>(null);
+  const urlRequestSeqRef = useRef(0);
 
   const loadAuthorizedUrl = useCallback(
     async (isRefresh: boolean) => {
       if (isTerminalRevokedRef.current) {
         return;
       }
+
+      const seq = ++urlRequestSeqRef.current;
 
       if (isRefresh) {
         setIsRefreshing(true);
@@ -79,7 +84,7 @@ export function DedicatedPdfViewerClient({
       try {
         const result = await viewParticipantRoundDocumentAction(document.id);
 
-        if (isTerminalRevokedRef.current) {
+        if (isTerminalRevokedRef.current || seq !== urlRequestSeqRef.current) {
           return;
         }
 
@@ -135,11 +140,18 @@ export function DedicatedPdfViewerClient({
 
   useEffect(() => {
     let cancelled = false;
+    const seq = ++urlRequestSeqRef.current;
 
     async function fetchInitialViewUrl() {
       try {
         const result = await viewParticipantRoundDocumentAction(document.id);
-        if (cancelled || isTerminalRevokedRef.current) return;
+        if (
+          cancelled ||
+          isTerminalRevokedRef.current ||
+          seq !== urlRequestSeqRef.current
+        ) {
+          return;
+        }
 
         if (!result.ok) {
           if (isTerminalAccessRevocationReason(result.reason)) {
@@ -175,7 +187,13 @@ export function DedicatedPdfViewerClient({
           };
         });
       } catch {
-        if (cancelled || isTerminalRevokedRef.current) return;
+        if (
+          cancelled ||
+          isTerminalRevokedRef.current ||
+          seq !== urlRequestSeqRef.current
+        ) {
+          return;
+        }
         setViewState({
           status: "error",
           reason: "error",
@@ -190,6 +208,24 @@ export function DedicatedPdfViewerClient({
       cancelled = true;
     };
   }, [document.id]);
+
+  // Scoped keyboard deterrent inside the dedicated PDF viewer shell only
+  useEffect(() => {
+    const shell = viewerShellRef.current;
+    if (!shell) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isDiscouragedPdfShortcut(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    shell.addEventListener("keydown", handleKeyDown);
+    return () => {
+      shell.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
 
   // Lightweight background polling (every 4s) to detect round closure or session revocation
   const shouldPollAccess =
@@ -268,7 +304,12 @@ export function DedicatedPdfViewerClient({
         : "Document Access Unavailable";
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[#200000] text-[#F5F0EC]">
+    <div
+      ref={viewerShellRef}
+      tabIndex={-1}
+      onContextMenu={(e) => e.preventDefault()}
+      className="flex h-dvh flex-col overflow-hidden bg-[#200000] text-[#F5F0EC] focus:outline-none"
+    >
       <header className="shrink-0 border-b border-[#542525] bg-[#200000] px-3 py-2.5 sm:px-5 sm:py-3">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 flex-1 items-center gap-3">
