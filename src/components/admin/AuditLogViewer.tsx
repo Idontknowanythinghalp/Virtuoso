@@ -45,6 +45,22 @@ const ACTION_OPTIONS = [
   { value: "auth.login_blocked_inactive", label: "Blocked Inactive Login" },
   { value: "auth.logout", label: "Logout" },
   {
+    value: "team_account.created",
+    label: "Team Account Created",
+  },
+  {
+    value: "team_account.password_reset",
+    label: "Team Password Reset",
+  },
+  {
+    value: "team_account.activated",
+    label: "Team Account Activated",
+  },
+  {
+    value: "team_account.deactivated",
+    label: "Team Account Deactivated",
+  },
+  {
     value: "team_session.registered",
     label: "Team Session Registered",
   },

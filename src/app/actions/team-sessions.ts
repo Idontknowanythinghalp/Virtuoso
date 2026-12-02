@@ -144,6 +144,7 @@ export async function revokeSingleTeamSessionAction(params: {
     }
 
     revalidatePath("/admin/team-sessions");
+    revalidatePath("/admin/team-accounts");
     revalidatePath("/admin/audit-logs");
 
     const [overviewRes, detailsRes] = await Promise.all([
@@ -217,6 +218,7 @@ export async function revokeTeamAllDevicesAction(params: {
     }
 
     revalidatePath("/admin/team-sessions");
+    revalidatePath("/admin/team-accounts");
     revalidatePath("/admin/audit-logs");
 
     const [overviewRes, detailsRes] = await Promise.all([
@@ -285,6 +287,7 @@ export async function revokeAllTeamsGlobalAction(params: {
     }
 
     revalidatePath("/admin/team-sessions");
+    revalidatePath("/admin/team-accounts");
     revalidatePath("/admin/audit-logs");
 
     const [overviewRes, detailsRes] = await Promise.all([
